@@ -1,0 +1,30 @@
+[project]
+name = "mcp-gateway"
+version = "0.1.0"
+description = "Single MCP endpoint that registers upstream MCP servers and routes tool calls to the right one."
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=4.1,<5",
+    "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+]
+
+[project.scripts]
+mcp-gateway = "gateway.__main__:main"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

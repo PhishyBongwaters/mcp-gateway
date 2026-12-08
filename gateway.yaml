@@ -1,0 +1,26 @@
+# One MCP endpoint in front of several upstream MCP servers.
+# ${VAR} and ${VAR:-default} are expanded from the environment at load time.
+
+gateway:
+  name: mcp-gateway
+  host: 127.0.0.1
+  port: 8000
+  cache_ttl: 60        # seconds an upstream's tool list is cached; null = refetch every call
+
+upstreams:
+  # stdio: the gateway owns a subprocess per session
+  calc:
+    transport: stdio
+    command: ${GATEWAY_PYTHON:-.venv/Scripts/python.exe}
+    args: ["examples/calc_server.py"]
+    policy:
+      default: deny
+      allow: ["add"]          # allow-list: secret_internal stays invisible and uncallable
+
+  # http: the gateway is a streamable-HTTP client
+  echo:
+    transport: http
+    url: "${ECHO_URL:-http://127.0.0.1:8001/mcp}"
+    policy:
+      default: allow
+      deny: ["rev*"]          # deny wins over default-allow
