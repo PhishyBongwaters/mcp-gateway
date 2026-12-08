@@ -2,7 +2,9 @@
 
 Loaded with :func:`load_config`. Values may contain ``${VAR}`` or
 ``${VAR:-default}`` references, expanded from the environment at load time so
-credentials never have to live in the file.
+credentials never have to live in the file. A ``.env`` beside the config (or the
+file named by ``--env``) supplies what the process environment does not already
+set, so one key file can serve both the gateway and an upstream on the same box.
 
 The schema is deliberately small::
 
@@ -28,7 +30,8 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +79,70 @@ def expand_env(value: str, where: str = "") -> str:
         )
 
     return _ENV.sub(replace, value)
+
+
+#: Read for unset variables when a config is loaded, unless told otherwise.
+DEFAULT_ENV_FILENAME = ".env"
+
+_ENV_ASSIGNMENT = re.compile(r"^(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<value>.*)$")
+
+
+def read_env_file(path: str | Path) -> dict[str, str]:
+    """Read a ``KEY=value`` file: the format every watcher already keeps its key in.
+
+    Lines that are not an assignment are skipped rather than rejected, because
+    the file in question is often the upstream's own ``.env`` and full of
+    settings this gateway will never ask for. A value is everything after the
+    first ``=``, with one layer of matching quotes removed. There are no inline
+    comments and no ``${}`` inside values: an API key is a bearer token, and
+    tokens are made of punctuation.
+    """
+    values: dict[str, str] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read env file {path}: {exc}") from exc
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _ENV_ASSIGNMENT.match(stripped)
+        if match is None:
+            continue
+        value = match.group("value").strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[match.group("name")] = value
+    return values
+
+
+def _env_file_for(config_path: Path, env_file: str | Path | None) -> Path | None:
+    """Which env file this config gets, if any. Naming one makes it mandatory."""
+    if env_file is not None:
+        path = Path(env_file)
+        if not path.is_file():
+            raise ConfigError(f"env file not found: {path}")
+        return path
+    sidecar = config_path.parent / DEFAULT_ENV_FILENAME
+    return sidecar if sidecar.is_file() else None
+
+
+@contextmanager
+def _env_file_scope(values: Mapping[str, str]) -> Iterator[None]:
+    """Make ``values`` visible to ``${VAR}`` expansion, without overriding the real environment.
+
+    The environment wins: someone who sets a variable on the command line means
+    to win against a file. Keys added here are removed again on the way out, so
+    reading a config never changes what a later upstream subprocess inherits.
+    """
+    added = [name for name in values if name not in os.environ]
+    for name in added:
+        os.environ[name] = values[name]
+    try:
+        yield
+    finally:
+        for name in added:
+            del os.environ[name]
 
 
 def _as_mapping(value: Any, what: str) -> dict[str, Any]:
@@ -535,18 +602,26 @@ def _claim(claimed: dict[str, str], namespace: str, owner: str) -> None:
     claimed[namespace] = owner
 
 
-def load_config(path: str | Path) -> GatewayConfig:
-    """Read, expand and validate a gateway YAML file."""
+def load_config(path: str | Path, *, env_file: str | Path | None = None) -> GatewayConfig:
+    """Read, expand and validate a gateway YAML file.
+
+    ``${VAR}`` resolves against the process environment first and an env file
+    second: the one named by ``env_file``, otherwise ``.env`` in the config's own
+    directory. That is what lets a box keep one key file: put this config next to
+    the watcher's ``.env`` and both read the same ``WATCHER_MCP_API_KEY``.
+    """
     path = Path(path)
     if not path.exists():
         raise ConfigError(f"config file not found: {path}")
-    try:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
-    try:
-        return GatewayConfig.from_document(document)
-    except ConfigError as exc:
-        # name the file: a gateway may be started with -c, and the message should
-        # say which document is wrong, not just what is wrong in it
-        raise ConfigError(f"{path}: {exc}") from exc
+    env_path = _env_file_for(path, env_file)
+    with _env_file_scope(read_env_file(env_path) if env_path else {}):
+        try:
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
+        try:
+            return GatewayConfig.from_document(document)
+        except ConfigError as exc:
+            # name the file: a gateway may be started with -c, and the message should
+            # say which document is wrong, not just what is wrong in it
+            raise ConfigError(f"{path}: {exc}") from exc

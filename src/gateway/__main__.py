@@ -21,6 +21,10 @@ DEFAULT_CONFIG = "gateway.yaml"
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="mcp-gateway", description=__doc__)
     parser.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="config file (default: %(default)s)")
+    parser.add_argument(
+        "--env",
+        help="KEY=value file for ${VAR} references (default: .env next to the config; the environment wins)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     sub = parser.add_subparsers(dest="command")
 
@@ -116,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         format="%(levelname)s %(name)s: %(message)s",
     )
     try:
-        config = load_config(Path(args.config))
+        config = load_config(Path(args.config), env_file=args.env)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2

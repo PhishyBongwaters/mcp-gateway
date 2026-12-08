@@ -169,6 +169,107 @@ def test_the_error_says_which_file(tmp_path, monkeypatch):
         load_config(path)
 
 
+ONE_HEADER = """
+upstreams:
+  a:
+    transport: http
+    url: http://x/mcp
+    headers: {Authorization: "Bearer ${FILE_KEY}"}
+"""
+
+
+def test_a_dot_env_beside_the_config_fills_the_gaps(tmp_path, monkeypatch):
+    """On the box that runs a watcher, its .env is already sitting next to the config."""
+    monkeypatch.delenv("FILE_KEY", raising=False)
+    (tmp_path / ".env").write_text("# the watcher keeps its key here\nFILE_KEY=abc#def\n", encoding="utf-8")
+
+    cfg = load_config(write(tmp_path, ONE_HEADER))
+
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer abc#def", "a token keeps its punctuation"
+
+
+def test_the_environment_beats_the_env_file(tmp_path, monkeypatch):
+    """Whoever sets a variable on the command line means to win against a file."""
+    monkeypatch.setenv("FILE_KEY", "from-the-environment")
+    (tmp_path / ".env").write_text("FILE_KEY=from-the-file\n", encoding="utf-8")
+
+    cfg = load_config(write(tmp_path, ONE_HEADER))
+
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer from-the-environment"
+
+
+def test_the_env_file_belongs_to_the_config_not_to_the_current_directory(tmp_path, monkeypatch):
+    """Reading whatever .env you happened to start in would be the surprise, not the feature."""
+    monkeypatch.delenv("FILE_KEY", raising=False)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / ".env").write_text("FILE_KEY=not-mine\n", encoding="utf-8")
+    monkeypatch.chdir(elsewhere)
+
+    with pytest.raises(ConfigError, match=r"\$\{FILE_KEY\} is not set"):
+        load_config(write(tmp_path, ONE_HEADER))
+
+
+def test_an_env_file_can_be_named_and_a_missing_one_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.delenv("FILE_KEY", raising=False)
+    keys = tmp_path / "keys.env"
+    keys.write_text("FILE_KEY=shared-with-the-watcher\n", encoding="utf-8")
+    config = write(tmp_path, ONE_HEADER)
+
+    cfg = load_config(config, env_file=keys)
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer shared-with-the-watcher"
+
+    with pytest.raises(ConfigError, match="env file not found"):
+        load_config(config, env_file=tmp_path / "typo.env")
+
+
+def test_env_file_syntax_is_dumb_on_purpose(tmp_path):
+    """Junk lines are skipped: the file is often the upstream's own, full of keys we ignore."""
+    from gateway.config import read_env_file
+
+    (tmp_path / ".env").write_text(
+        textwrap.dedent(
+            """
+            # comment
+            export Q="quoted value"
+            this is not an assignment
+            9BAD=x
+            RAW=${OTHER}
+            EMPTY=
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    assert read_env_file(tmp_path / ".env") == {"Q": "quoted value", "RAW": "${OTHER}", "EMPTY": ""}
+
+
+def test_an_env_file_value_is_never_expanded_again(tmp_path, monkeypatch):
+    """A second pass would turn a token containing ${...} into a mystery error."""
+    monkeypatch.delenv("OTHER", raising=False)
+    (tmp_path / ".env").write_text("FILE_KEY=${OTHER}\n", encoding="utf-8")
+
+    cfg = load_config(write(tmp_path, ONE_HEADER))
+
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer ${OTHER}"
+
+
+def test_the_cli_passes_env_through_to_the_loader(monkeypatch, capsys):
+    from gateway import __main__ as cli
+
+    seen: dict[str, object] = {}
+
+    def stop_here(path, *, env_file=None):
+        seen["env_file"] = env_file
+        raise ConfigError("stop here")
+
+    monkeypatch.setattr(cli, "load_config", stop_here)
+
+    assert cli.main(["-c", "gateway.yaml", "--env", "keys.env", "run"]) == 2
+    assert seen["env_file"] == "keys.env"
+    assert "config error: stop here" in capsys.readouterr().err
+
+
 def test_an_empty_default_is_allowed(tmp_path, monkeypatch):
     """`${VAR:-}` is how you say empty really is the value."""
     monkeypatch.delenv("NOT_SET", raising=False)

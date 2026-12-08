@@ -27,8 +27,10 @@ uv pip install -e ".[dev]"
 .venv\Scripts\python.exe examples/client_probe.py       # terminal 3: a client
 ```
 
-`-c path/to/config.yaml` goes **before** the subcommand. Point a real client at
-it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`.
+`-c path/to/config.yaml` and `--env path/to/keys.env` go **before** the
+subcommand; `--env` names the `KEY=value` file that fills `${VAR}` references the
+process environment does not, and the default is `.env` beside the config. Point a
+real client at it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`.
 
 `mcp-gateway tools` connects to everything and prints the two lists that matter
 — what the endpoint publishes, and what each backend actually offers. The gap
@@ -102,6 +104,17 @@ fails with a 401 that reads like an auth problem, not like a missing file. `${VA
 is how you say empty was intended. Expansion covers `url`, `command`, `args`,
 `cwd`, `headers`, `env`, `verify`, `default_target` and the arg-rule matchers; the
 error names the file, the upstream and the field.
+
+The values come from the process environment first and a `KEY=value` file second:
+`.env` in the config's own directory, or the file named by `--env`. Usually no new
+secrets file is needed — on a box that already runs a watcher, put the gateway's
+config next to that watcher's `.env` and write `Bearer ${WATCHER_MCP_API_KEY}` for
+the member that lives there. The environment beats the file, so an explicit
+`WATCHER_GOD_KEY=…` still wins. The file is read plainly on purpose: everything
+after the first `=` is the value, one layer of matching quotes is removed, lines
+that are not `NAME=value` are skipped (the upstream's own `.env` is full of keys
+this gateway never asks for), and a value is never expanded again, so a token
+containing `${…}` stays itself.
 
 ## Tool policy
 

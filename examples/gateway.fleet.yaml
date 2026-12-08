@@ -12,6 +12,19 @@
 #
 # If a watcher sets WATCHER_MCP_ALLOWED_HOSTS, the name the gateway dials has to be
 # in that list, or the watcher answers 421 before MCP is reached.
+#
+# The ${VAR}s below come from the environment, or from the .env next to this file.
+# On the box that also runs a watcher there is usually nothing to write: put this
+# file beside that watcher's own .env, dial the local member over loopback, and use
+# the variable name that file already uses -
+#
+#   watcher_1070d:
+#     url: http://127.0.0.1:8000/mcp
+#     headers: {Authorization: "Bearer ${WATCHER_MCP_API_KEY}"}
+#
+# The other two still need their own keys, because nothing on this box knows them.
+# Check the whole thing before serving: `mcp-gateway -c <this file> tools` says
+# which target answered, which one 401'd, and which one is asleep.
 
 name: mcp-gateway-fleet
 listen:
