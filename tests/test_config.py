@@ -296,3 +296,16 @@ def test_the_fleet_example_is_valid_config():
     denied = [rule.tool for rule in cfg.arg_rules if rule.deny]
     assert denied.count("watchers_run") == 2, "the rules that matter name the published tool"
     assert [rule.tool for rule in cfg.arg_rules if not rule.deny] == ["watchers_read_file"] * 2
+
+
+def test_the_mixed_example_is_valid_config():
+    """examples/gateway.mixed.yaml shows two different servers on one endpoint."""
+    from gateway.config import load_config
+
+    repo = Path(__file__).resolve().parents[1]
+    cfg = load_config(repo / "examples" / "gateway.mixed.yaml")
+
+    assert isinstance(cfg.upstreams["watchers"], AliasSpec)
+    assert sorted(cfg.upstreams["watchers"].targets) == ["1070d", "god"]
+    assert cfg.upstreams["easy"].url == "http://127.0.0.1:8100/mcp"
+    assert [rule.tool for rule in cfg.arg_rules] == ["watchers_run", "easy_*"], "both classes are guarded by name"

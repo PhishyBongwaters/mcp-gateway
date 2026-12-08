@@ -76,15 +76,22 @@ upstreams:
     # which is what you want while the watchers are being rolled out.
     ttl: 30
 
-  # An easy-mcp workspace can sit on the same endpoint, unrelated to the fleet.
-  # easy-mcp is private: clone it first, or the stdio command dies at startup.
+  # A second, unrelated server can sit on the same endpoint. easy-mcp is a Python
+  # package that serves its YAML-defined tools over HTTP, so it runs as its own
+  # process and the gateway only dials its URL:
+  #
+  #   MCP_TOKEN=<secret> python -m easy_mcp --config mcp.yml
+  #
+  # easy-mcp's default port is 8000, which is what the watchers use on their own
+  # boxes: move it (server.port) before pointing the gateway at it. See
+  # examples/gateway.mixed.yaml for the whole file.
   # easy:
-  #   transport: stdio
-  #   command: ${GO_BIN:-go}
-  #   args: ["run", "./cmd/easy-mcp", "-config", "C:/Users/macdo/Documents/GitHub/easy-mcp/config.example.json"]
+  #   transport: http
+  #   url: http://127.0.0.1:8100/mcp
+  #   headers: {Authorization: "Bearer ${EASY_MCP_TOKEN}"}
   #   policy:
-  #     default: deny
-  #     allow: ["gh_*", "code_*"]
+  #     default: allow
+  #     deny: ["run"]
 
 # Top-level rules name published tools, because the gateway is what checks them.
 # This is the layer that decides what `watchers_run` may execute.

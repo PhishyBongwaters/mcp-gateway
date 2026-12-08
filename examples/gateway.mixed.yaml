@@ -1,0 +1,52 @@
+# Two different servers behind one endpoint: the watcher fleet plus an easy-mcp
+# instance. Start easy-mcp first - it is its own process, the gateway only talks
+# to its URL:
+#
+#   python -m easy_mcp --config mcp.yml        # MCP_TOKEN=<the token below>
+#   mcp-gateway -c examples/gateway.mixed.yaml run
+#
+# One client connection now sees the fleet's watcher tools with a `target`
+# argument and easy-mcp's tools without one. `watchers_ping` and `easy_ping` are
+# different tools with the same job on different boxes.
+name: mixed
+listen:
+  host: 127.0.0.1
+  port: 8080
+
+upstreams:
+  watcher_god:
+    transport: http
+    url: https://god.tail8977ff.ts.net/mcp
+    headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
+
+  watcher_1070d:
+    transport: http
+    url: http://192.168.2.20:8000/mcp
+    headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
+
+  watchers:
+    transport: alias
+    alias_of: {watcher_god: god, watcher_1070d: 1070d}
+    expose:
+      god: ["read_*", "file_*", "system_snapshot", "ping"]
+      1070d: ["*"]
+    default_target: 1070d
+    timeout: 2
+
+  easy:
+    transport: http
+    url: http://127.0.0.1:8100/mcp          # easy-mcp's default port is 8000: move it
+    headers: {Authorization: "Bearer ${EASY_MCP_TOKEN}"}
+    policy:
+      default: allow
+      deny: ["run"]                        # whatever command-runner easy-mcp was told to expose
+
+arg_rules:
+  - tool: watchers_run
+    arg: command
+    contains: ["shutdown", "diskpart", "format "]
+    reason: not from a remote chat
+  - tool: easy_*
+    arg: url
+    contains: ["file://", "169.254."]
+    reason: no filesystem or link-local fetches through this gateway

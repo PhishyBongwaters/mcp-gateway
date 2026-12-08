@@ -82,7 +82,12 @@ async def _print_tools(config: GatewayConfig) -> int:
         policy = ToolPolicy(default=spec.policy.default, allow=tuple(spec.policy.allow), deny=tuple(spec.policy.deny))
         kept = [tool for tool in names if policy.exposes(tool)]
         published = [tool for tool in kept if f"{name}_{tool}" in exposed]
-        print(f"  {name}: {len(names)} advertised, {len(kept)} past policy, {len(published)} on its own namespace{note}")
+        counts = f"{len(names)} advertised, {len(kept)} past policy"
+        if name in members:
+            # only an alias member can pass its own policy and still be hidden, by
+            # the alias's expose; for a plain upstream the two counts are the same
+            counts += f", {len(published)} on its own namespace"
+        print(f"  {name}: {counts}{note}")
         if hidden := [tool for tool in names if tool not in kept]:
             print(f"    hidden by policy: {', '.join(hidden)}")
 

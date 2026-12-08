@@ -41,7 +41,7 @@ unreachable, so it doubles as a pre-flight check:
   calc_add
 
 per upstream:
-  calc: 2 advertised, 1 past policy, 1 on its own namespace
+  calc: 2 advertised, 1 past policy
     hidden by policy: secret_internal
   echo: UNREACHABLE (http) MCPError: Server returned an error response
     probe says: HTTP 401 from 127.0.0.1:8001 - it wants credentials the
@@ -222,11 +222,19 @@ arg_rules:
 box that is only ever read from, and the deny list that keeps `watchers_run` out
 of disaster territory.
 
+`examples/gateway.mixed.yaml` is the same endpoint with two different servers on
+it: that fleet (two of the watchers) plus an easy-mcp instance, whose tools take
+no `target` because there is only one of it. An HTTP upstream is a process the
+gateway dials, never one it starts, so easy-mcp runs first —
+`python -m easy_mcp --config mcp.yml` — and the arg rules in that file show one
+policy layer guarding both classes at once, by published name.
+
 ## Layout
 
 ```
 gateway.yaml                  upstreams + policy
 examples/gateway.fleet.yaml   three watcher-mcp instances behind one alias
+examples/gateway.mixed.yaml   the fleet plus an easy-mcp server on one endpoint
 src/gateway/
   config.py                   load + validate; env expansion; specific errors
   policy.py                   ToolPolicy allow/deny, ArgPolicy argument rules

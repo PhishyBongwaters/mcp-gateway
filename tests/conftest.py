@@ -10,7 +10,7 @@ import pytest
 #: repo only load when their secrets are present. Tests that read those files get
 #: dummy values here; the point of the requirement is that a real run never starts
 #: with a half-filled environment.
-EXAMPLE_CONFIG_VARS = ("WATCHER_GOD_KEY", "WATCHER_1070D_KEY", "WATCHER_DEBIAN_KEY")
+EXAMPLE_CONFIG_VARS = ("WATCHER_GOD_KEY", "WATCHER_1070D_KEY", "WATCHER_DEBIAN_KEY", "EASY_MCP_TOKEN")
 
 
 @pytest.fixture(autouse=True)
