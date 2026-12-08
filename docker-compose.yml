@@ -1,0 +1,124 @@
+name: mcp-gateway
+
+x-authentik-env: &authentik-env
+  AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+  AUTHENTIK_POSTGRESQL__NAME: authentik
+  AUTHENTIK_POSTGRESQL__USER: authentik
+  AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_DB_PASSWORD:?set in .env}
+  AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?set in .env}
+  AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD:?set in .env}
+  AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL:-admin@example.com}
+  AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+  AUTHENTIK_LOG_LEVEL: info
+
+services:
+  traefik:
+    image: traefik:v3.2
+    command:
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:?set in .env}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.tlschallenge=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic/dynamic.yml:ro
+      - traefik-letsencrypt:/letsencrypt
+    restart: unless-stopped
+
+  authentik-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${AUTHENTIK_DB_PASSWORD:?set in .env}
+    volumes:
+      - authentik-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authentik -d authentik"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12}
+    command: server
+    environment: *authentik-env
+    volumes:
+      - ./authentik/blueprints:/blueprints/custom:ro
+      - authentik-media:/media
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2024.12}
+    command: worker
+    environment: *authentik-env
+    volumes:
+      - ./authentik/blueprints:/blueprints/custom:ro
+      - authentik-media:/media
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  gateway-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${GATEWAY_DB_PASSWORD:?set in .env}
+    volumes:
+      - gateway-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  gateway:
+    build: ./gateway
+    environment:
+      GATEWAY_PUBLIC_URL: https://${MCP_HOST:?set in .env}
+      GATEWAY_DB_DSN: postgresql://gateway:${GATEWAY_DB_PASSWORD}@gateway-postgres:5432/gateway
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?set in .env}
+      AUTHENTIK_ISSUER: https://${AUTHENTIK_HOST:?set in .env}/application/o/mcp-gateway/
+      AUTHENTIK_JWKS_URL: http://authentik-server:9000/application/o/mcp-gateway/jwks/
+      GATEWAY_AUDIENCE: ${MCP_HOST:?set in .env}
+      GATEWAY_OIDC_CLIENT_ID: ${GATEWAY_OIDC_CLIENT_ID:?set in .env}
+      GATEWAY_OIDC_CLIENT_SECRET: ${GATEWAY_OIDC_CLIENT_SECRET:?set in .env}
+      REGISTRY_PATH: /app/registry.yaml
+      UPSTREAM_GITHUB_MCP_URL: http://github-mcp:8000/mcp
+      UPSTREAM_GITHUB_MCP_TOKEN: ${GITHUB_MCP_TOKEN:?set in .env}
+      LOG_LEVEL: info
+    volumes:
+      - ./gateway/registry.yaml:/app/registry.yaml:ro
+    depends_on:
+      gateway-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  github-mcp:
+    build:
+      context: https://github.com/PhishyBongwaters/easy-mcp.git#main
+    profiles: ["github"]
+    environment:
+      MCP_TOKEN: ${GITHUB_MCP_TOKEN:?set in .env}
+    volumes:
+      - ./github-mcp/mcp.yml:/app/mcp.yml:ro
+    restart: unless-stopped
+
+volumes:
+  authentik-pg:
+  authentik-media:
+  gateway-pg:
+  traefik-letsencrypt:

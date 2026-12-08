@@ -1,0 +1,47 @@
+http:
+  routers:
+    authentik:
+      rule: "Host(`${AUTHENTIK_HOST}`)"
+      entryPoints: [websecure]
+      service: authentik
+      tls:
+        certResolver: le
+
+    gateway:
+      rule: "Host(`${MCP_HOST}`)"
+      entryPoints: [websecure]
+      service: gateway
+      tls:
+        certResolver: le
+      middlewares: [no-compress]
+      priority: 10
+
+  middlewares:
+    no-compress: {}
+
+  services:
+    authentik:
+      loadBalancer:
+        servers:
+          - url: "http://authentik-server:9000"
+        passHostHeader: true
+        serversTransport: authentik-transport
+
+    gateway:
+      loadBalancer:
+        servers:
+          - url: "http://gateway:8000"
+        passHostHeader: true
+        serversTransport: mcp-transport
+
+  serversTransports:
+    authentik-transport:
+      forwardingTimeouts:
+        dialTimeout: 30s
+        responseHeaderTimeout: 60s
+        idleConnTimeout: 90s
+    mcp-transport:
+      forwardingTimeouts:
+        dialTimeout: 30s
+        responseHeaderTimeout: 0s
+        idleConnTimeout: 300s

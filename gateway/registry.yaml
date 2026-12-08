@@ -1,0 +1,23 @@
+services:
+  github:
+    url: ${UPSTREAM_GITHUB_MCP_URL}
+    bearer_token: ${UPSTREAM_GITHUB_MCP_TOKEN}
+    credential:
+      kind: header
+      header: X-GitHub-Token
+    description: >
+      Read GitHub repositories. Public repos need no credential; private
+      repos require the user to connect a personal access token at /connect.
+    tools:
+      github_repo_info: { tier: 0 }
+      github_list_branches: { tier: 0 }
+      github_list_files: { tier: 0 }
+      github_list_tree: { tier: 0 }
+      github_read_file: { tier: 0 }
+      github_readme: { tier: 0 }
+      github_search_repos: { tier: 0 }
+      github_list_commits: { tier: 0 }
+      github_list_issues: { tier: 0 }
+      github_list_pull_requests: { tier: 0 }
+      github_list_releases: { tier: 0 }
+      github_rate_limit: { tier: 0 }

@@ -1,0 +1,174 @@
+# Read-only GitHub repo viewer exposed through the gateway's easy-mcp upstream.
+# Every tool forwards the per-user token via ${REQUEST_HEADER:X-GitHub-Token}.
+# The gateway injects that header from its encrypted credential store.
+server:
+  name: github
+  host: 0.0.0.0
+  port: 8000
+
+tools:
+  - name: github_repo_info
+    description: "Get metadata for a GitHub repo: description, stars, default branch, language, license, topics. Pass owner and repo."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner:
+        type: string
+        description: "GitHub user or org that owns the repo"
+        required: true
+      repo:
+        type: string
+        description: "Repository name"
+        required: true
+
+  - name: github_list_branches
+    description: "List all branches of a GitHub repo (up to 100)."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/branches?per_page=100"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+
+  - name: github_list_files
+    description: "List files and folders at a path in a GitHub repo on a given branch. Pass path '' for the repo root."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+      branch: { type: string, description: "Branch name", required: true }
+      path: { type: string, description: "Folder path; '' for root", required: false, default: "" }
+
+  - name: github_list_tree
+    description: "List the FULL recursive file tree of a GitHub repo in one call."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+      branch: { type: string, description: "Branch name", required: true }
+
+  - name: github_read_file
+    description: "Read the raw text of one file from a GitHub repo on a given branch."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+      method: GET
+      headers:
+        Accept: "application/vnd.github.raw"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+      path: { type: string, description: "Repo-relative file path", required: true }
+      branch: { type: string, description: "Branch name", required: true }
+
+  - name: github_readme
+    description: "Read a GitHub repo's README as plain text on a given branch."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/readme?ref={branch}"
+      method: GET
+      headers:
+        Accept: "application/vnd.github.raw"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+      branch: { type: string, description: "Branch name", required: true }
+
+  - name: github_search_repos
+    description: "Search public GitHub repos by keyword. Use + for spaces. Returns top 5 matches."
+    http:
+      url: "https://api.github.com/search/repositories?q={query}&per_page=5"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      query: { type: string, description: "Search keywords, use + for spaces", required: true }
+
+  - name: github_list_commits
+    description: "List the most recent commits on a branch (latest 10)."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/commits?sha={branch}&per_page=10"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+      branch: { type: string, description: "Branch name", required: true }
+
+  - name: github_list_issues
+    description: "List open issues on a GitHub repo (latest 10; also returns PRs)."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/issues?state=open&per_page=10"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+
+  - name: github_list_pull_requests
+    description: "List open pull requests on a GitHub repo (latest 10)."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/pulls?state=open&per_page=10"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+
+  - name: github_list_releases
+    description: "List releases of a GitHub repo (latest 10)."
+    http:
+      url: "https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters:
+      owner: { type: string, description: "Repo owner", required: true }
+      repo: { type: string, description: "Repository name", required: true }
+
+  - name: github_rate_limit
+    description: "Show the GitHub API rate limit status. No parameters."
+    http:
+      url: "https://api.github.com/rate_limit"
+      method: GET
+      headers:
+        Accept: "application/vnd.github+json"
+        User-Agent: "easy-mcp-github"
+        Authorization: "Bearer ${REQUEST_HEADER:X-GitHub-Token}"
+    parameters: {}

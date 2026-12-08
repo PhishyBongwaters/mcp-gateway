@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect GitHub — MCP Gateway</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: .25rem; }
+  .sub { color: #666; margin-bottom: 2rem; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1.25rem; margin-bottom: 1rem; }
+  .card.ok { border-color: #2a7; }
+  input[type=password] { width: 100%; box-sizing: border-box; padding: .5rem;
+    font: inherit; border: 1px solid #bbb; border-radius: 6px; margin: .5rem 0; }
+  button { font: inherit; padding: .5rem 1rem; border-radius: 6px;
+    border: 1px solid #bbb; background: #f6f6f6; cursor: pointer; }
+  button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  button.danger { color: #b00; border-color: #e0b4b4; }
+  .badge { display: inline-block; font-size: .8rem; padding: .15rem .5rem;
+    border-radius: 999px; background: #e8f5e9; color: #2a7; }
+  .err { color: #b00; }
+  .note { font-size: .85rem; color: #666; }
+  footer { margin-top: 2rem; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+  <h1>Connect GitHub</h1>
+  <p class="sub">Signed in as <strong>{{ user }}</strong>.</p>
+
+  {% if error %}<p class="err">{{ error }}</p>{% endif %}
+  {% if ok %}<p class="badge">Saved.</p>{% endif %}
+  {% if removed %}<p class="badge">Removed.</p>{% endif %}
+
+  {% if github_connected %}
+  <div class="card ok">
+    <strong>GitHub connected</strong> <span class="badge">active</span>
+    {% if github_hint %}<div class="note">Token {{ github_hint }}</div>{% endif %}
+    <form method="post" action="/connect/github/remove" style="margin-top:.75rem">
+      <button class="danger" type="submit">Remove token</button>
+    </form>
+  </div>
+  {% else %}
+  <div class="card">
+    <strong>GitHub not connected</strong>
+    <p class="note">
+      Paste a GitHub personal access token to read private repositories.
+      Public repositories work without one. Create a fine-grained token with
+      <em>Contents: Read-only</em> at
+      <a href="https://github.com/settings/tokens?type=beta" rel="noreferrer">github.com/settings/tokens</a>.
+    </p>
+    <form method="post" action="/connect/github">
+      <input type="password" name="token" placeholder="github_pat_..." required autocomplete="off">
+      <button class="primary" type="submit">Save token</button>
+    </form>
+  </div>
+  {% endif %}
+
+  <footer>
+    <span></span>
+    <form method="post" action="/connect/logout"><button type="submit">Sign out</button></form>
+  </footer>
+</body>
+</html>
