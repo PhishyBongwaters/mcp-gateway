@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import textwrap
 from pathlib import Path
 
@@ -136,10 +137,62 @@ def test_env_expansion(tmp_path, monkeypatch):
     assert cfg.upstreams["b"].url == "http://localhost:1/mcp"
 
 
-def test_unset_env_var_without_default_is_an_error(tmp_path, monkeypatch):
+def test_unset_env_var_without_default_names_the_variable(tmp_path, monkeypatch):
+    """A forgotten key must fail here, not later as a 401 from the upstream."""
     monkeypatch.delenv("NOPE", raising=False)
-    with pytest.raises(ConfigError, match="NOPE"):
-        load_config(write(tmp_path, "upstreams:\n  a: {transport: http, url: ${NOPE}}\n"))
+    with pytest.raises(ConfigError, match=r"\$\{NOPE\} is not set"):
+        load_config(write(tmp_path, "upstreams:\n  a:\n    transport: http\n    url: ${NOPE}\n"))
+
+
+def test_a_missing_key_in_a_header_is_an_error_too(tmp_path, monkeypatch):
+    """The dangerous one: an empty bearer token still connects, and gets 401."""
+    monkeypatch.delenv("WATCHER_KEY", raising=False)
+    with pytest.raises(ConfigError, match=r"headers\.Authorization.*\$\{WATCHER_KEY\}"):
+        load_config(
+            write(
+                tmp_path,
+                """
+                upstreams:
+                  a:
+                    transport: http
+                    url: http://x/mcp
+                    headers: {Authorization: "Bearer ${WATCHER_KEY}"}
+                """,
+            )
+        )
+
+
+def test_the_error_says_which_file(tmp_path, monkeypatch):
+    monkeypatch.delenv("NOPE", raising=False)
+    path = write(tmp_path, "upstreams:\n  a:\n    transport: http\n    url: ${NOPE}\n")
+    with pytest.raises(ConfigError, match=re.escape(str(path))):
+        load_config(path)
+
+
+def test_an_empty_default_is_allowed(tmp_path, monkeypatch):
+    """`${VAR:-}` is how you say empty really is the value."""
+    monkeypatch.delenv("NOT_SET", raising=False)
+    cfg = load_config(
+        write(tmp_path, "upstreams:\n  a:\n    transport: http\n    url: http://x/mcp\n    cwd: ${NOT_SET:-}\n")
+    )
+    assert cfg.upstreams["a"].cwd == ""
+
+
+def test_command_arguments_expand(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKEN", "s3cret")
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            upstreams:
+              a:
+                transport: stdio
+                command: python
+                args: ["-m", "server", "--token", "${TOKEN}"]
+            """,
+        )
+    )
+    assert cfg.upstreams["a"].args[-1] == "s3cret"
 
 
 def test_an_alias_becomes_an_alias_spec(tmp_path):

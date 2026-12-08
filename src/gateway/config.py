@@ -52,17 +52,28 @@ class ConfigError(ValueError):
     """The configuration file is malformed or refers to an undefined upstream."""
 
 
-def expand_env(value: str) -> str:
+def expand_env(value: str, where: str = "") -> str:
     """Expand ``${VAR}`` and ``${VAR:-default}`` against the environment.
 
-    An unset variable with no default expands to the empty string, which the
-    validators below turn into a specific error rather than a mysterious
-    connection failure.
+    An unset variable with no default is an error that names the variable.
+    Expanding it to the empty string instead turns a forgotten key into a 401
+    from an upstream, which reads like an authentication problem rather than the
+    one line the environment is missing. Write ``${VAR:-}`` when empty is the
+    value you want.
     """
 
     def replace(match: re.Match[str]) -> str:
-        default = match.group("default") or ""
-        return os.environ.get(match.group("name"), default)
+        default = match.group("default")
+        if default is not None:
+            return default
+        name = match.group("name")
+        if name in os.environ:
+            return os.environ[name]
+        prefix = f"{where}: " if where else ""
+        raise ConfigError(
+            f"{prefix}${{{name}}} is not set. Set it, or give it a default as "
+            f"${{{name}:-value}} (${{{name}:-}} for empty)."
+        )
 
     return _ENV.sub(replace, value)
 
@@ -98,8 +109,13 @@ def _as_verify(value: Any, what: str) -> bool | str | None:
         return value
     if not isinstance(value, str):
         raise ConfigError(f"{what} must be true, false, or a path to a CA file, got {value!r}")
-    text = _expand(value)
+    text = _expand(value, what)
     return None if text is None or text.strip().lower() in ("", "default") else text
+
+
+def _as_env_list(value: Any, what: str) -> list[str]:
+    """A list of strings with ``${VAR}`` expanded, for values that reach a process."""
+    return [_expand(item, what) for item in _as_str_list(value, what)]
 
 
 def _as_float(value: Any, what: str, *, allow_zero: bool = False) -> float | None:
@@ -165,9 +181,9 @@ def _arg_rule_from(raw: Any, where: str) -> ArgRule:
     rule = ArgRule(
         tool=str(data.get("tool", "*")),
         arg=str(data.get("arg", ALL_ARGS)),
-        match=_expand_str(data.get("match")),
-        equals=_expand_str(data.get("equals")),
-        contains=tuple(_expand(item) for item in contains),
+        match=_expand_str(data.get("match"), f"{where}: match"),
+        equals=_expand_str(data.get("equals"), f"{where}: equals"),
+        contains=tuple(_expand(item, f"{where}: contains") for item in contains),
         deny=bool(data.get("deny", True)),
         reason=str(data.get("reason", "")),
     )
@@ -176,12 +192,12 @@ def _arg_rule_from(raw: Any, where: str) -> ArgRule:
     return rule
 
 
-def _expand_str(value: Any) -> str | None:
-    return None if value is None else _expand(value)
+def _expand_str(value: Any, where: str = "") -> str | None:
+    return None if value is None else _expand(value, where)
 
 
-def _expand(value: Any) -> str:
-    return expand_env(str(value))
+def _expand(value: Any, where: str = "") -> str:
+    return expand_env(str(value), where)
 
 
 # --------------------------------------------------------------------------- #
@@ -282,12 +298,18 @@ class UpstreamSpec:
         spec = cls(
             name=name,
             transport=transport,
-            command=_expand_str(data.get("command")),
-            args=_as_str_list(data.get("args"), f"upstream {name!r}: args"),
-            env={str(k): _expand(v) for k, v in _as_mapping(data.get("env"), f"upstream {name!r}: env").items()},
-            cwd=_expand_str(data.get("cwd")),
-            url=_expand_str(data.get("url")),
-            headers={str(k): _expand(v) for k, v in _as_mapping(data.get("headers"), f"upstream {name!r}: headers").items()},
+            command=_expand_str(data.get("command"), f"upstream {name!r}: command"),
+            args=_as_env_list(data.get("args"), f"upstream {name!r}: args"),
+            env={
+                str(k): _expand(v, f"upstream {name!r}: env.{k}")
+                for k, v in _as_mapping(data.get("env"), f"upstream {name!r}: env").items()
+            },
+            cwd=_expand_str(data.get("cwd"), f"upstream {name!r}: cwd"),
+            url=_expand_str(data.get("url"), f"upstream {name!r}: url"),
+            headers={
+                str(k): _expand(v, f"upstream {name!r}: headers.{k}")
+                for k, v in _as_mapping(data.get("headers"), f"upstream {name!r}: headers").items()
+            },
             verify=_as_verify(data.get("verify"), f"upstream {name!r}: verify"),
             policy=PolicySpec.from_raw(data.get("policy"), where=f"upstream {name!r}"),
             timeout=_as_float(data.get("timeout"), f"upstream {name!r}: timeout"),
@@ -398,7 +420,7 @@ class AliasSpec:
             policy=policy,
             own_namespace=tuple(_as_str_list(data.get("own_namespace"), f"upstream {name!r}: own_namespace")),
             prefix=str(data.get("prefix") or name),
-            default_target=_expand_str(data.get("default_target")),
+            default_target=_expand_str(data.get("default_target"), f"upstream {name!r}: default_target"),
             timeout=_as_float(data.get("timeout"), f"upstream {name!r}: timeout"),
             ttl=_as_float(data.get("ttl"), f"upstream {name!r}: ttl", allow_zero=True),
             enabled=bool(data.get("enabled", True)),
@@ -463,6 +485,13 @@ class GatewayConfig:
             transport = str(_as_mapping(raw, f"upstream {name!r}").get("transport", "stdio")).strip().lower()
             upstreams[name] = AliasSpec.from_raw(name, raw) if transport == "alias" else UpstreamSpec.from_raw(name, raw)
 
+        raw_port = listen.get("port", DEFAULT_PORT)
+        port_text = _expand(raw_port, "listen.port")
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise ConfigError(f"listen.port must be a port number, got {port_text!r}") from exc
+
         config = cls(
             name=str(data.get("name", "mcp-gateway")),
             upstreams=upstreams,
@@ -470,8 +499,8 @@ class GatewayConfig:
                 _arg_rule_from(rule, f"arg_rules[{index}]")
                 for index, rule in enumerate(data.get("arg_rules") or [])
             ],
-            listen_host=str(listen.get("host", "127.0.0.1")),
-            listen_port=int(listen.get("port", DEFAULT_PORT)),
+            listen_host=_expand(listen.get("host", "127.0.0.1"), "listen.host") or "127.0.0.1",
+            listen_port=port,
         )
         config._validate()
         return config
@@ -514,4 +543,9 @@ def load_config(path: str | Path) -> GatewayConfig:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ConfigError(f"{path}: invalid YAML: {exc}") from exc
-    return GatewayConfig.from_document(document)
+    try:
+        return GatewayConfig.from_document(document)
+    except ConfigError as exc:
+        # name the file: a gateway may be started with -c, and the message should
+        # say which document is wrong, not just what is wrong in it
+        raise ConfigError(f"{path}: {exc}") from exc
