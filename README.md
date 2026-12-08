@@ -43,8 +43,18 @@ unreachable, so it doubles as a pre-flight check:
 per upstream:
   calc: 2 advertised, 1 past policy, 1 on its own namespace
     hidden by policy: secret_internal
-  echo: UNREACHABLE (http) RuntimeError: Client failed to connect: ...
+  echo: UNREACHABLE (http) MCPError: Server returned an error response
+    probe says: HTTP 401 from 127.0.0.1:8001 - it wants credentials the
+    gateway did not present, or rejected the ones it did
 ```
+
+The MCP client has one message for every transport failure — a wrong API key, a
+sleeping machine and a tunnel that routes to nothing all arrive as `Server
+returned an error response`. So an unreachable upstream gets a second line from a
+direct probe of the transport: the status code and what usually causes it, the
+name that did not resolve, the port that refused, or the fact that it answered
+the MCP handshake and the problem is above the transport. That probe runs only in
+`tools`; the serving path never pays for it.
 
 ## Config
 
@@ -78,6 +88,21 @@ arg_rules:                         # the gateway checks these, so use published 
 Unknown keys are errors, not suggestions: a misspelled `alow` fails at load with
 the key it did not recognise and what it expected.
 
+A bare `${VAR}` is a variable that **must** be set, and the gateway says so at
+startup rather than expanding it to nothing:
+
+```
+config error: gateway.yaml: upstream 'echo': headers.Authorization: ${ECHO_TOKEN} is
+not set. Set it, or give it a default as ${ECHO_TOKEN:-value} (${ECHO_TOKEN:-} for empty).
+```
+
+Expanding a forgotten key to the empty string is the one config mistake that
+comes back later looking like a different bug: an `Authorization: Bearer ` header
+fails with a 401 that reads like an auth problem, not like a missing file. `${VAR:-}`
+is how you say empty was intended. Expansion covers `url`, `command`, `args`,
+`cwd`, `headers`, `env`, `verify`, `default_target` and the arg-rule matchers; the
+error names the file, the upstream and the field.
+
 ## Tool policy
 
 Matched against each upstream's **own** tool names, before the `<upstream>_`
@@ -107,6 +132,12 @@ to read all of them to decide where a call goes. `transport: alias` publishes
 each tool **once** and adds one required argument, `target`, whose enum is the
 fleet. The gateway strips that argument before forwarding, so the upstream sees
 exactly the call it would have seen directly.
+
+Each watcher binds `127.0.0.1:8000` on its own box, so the `url` is whatever
+gives that port a reachable address — a Tailscale address, or a LAN one — and the
+API key rides in `headers`. If the watcher sets `WATCHER_MCP_ALLOWED_HOSTS`, the
+name in the `url` has to appear in that list or the watcher answers 421 before
+any MCP message is read; unset, its own API key is the only gate.
 
 ```yaml
 upstreams:
@@ -202,8 +233,9 @@ src/gateway/
   middleware.py               ArgumentPolicy: refuses calls at tools/call
   aliasing.py                 AliasProvider/AliasTool: one surface, target-routed
   upstreams.py                ProxyProvider per upstream, alias per fleet
+  diagnostics.py              why an upstream is unreachable, in words
   __main__.py                 run | tools
-tests/                        59 tests, incl. live HTTP and live stdio upstreams
+tests/                        77 tests, incl. live HTTP and live stdio upstreams
 examples/                     calc (stdio), echo (http), client_probe
 legacy/                       the first attempt, archived; see legacy/README.md
 ```

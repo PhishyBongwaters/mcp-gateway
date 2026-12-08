@@ -4,8 +4,13 @@
 # `watchers_run` with target: god | 1070d | debian instead of three near-identical
 # servers whose tools differ only by a hostname prefix.
 #
-# Each watcher binds to localhost on its own box, so what the gateway dials is the
-# Tailnet address (or a LAN address), with the watcher's own bearer token.
+# Each watcher binds 127.0.0.1:8000 on its own box (WATCHER_MCP_BIND / PORT), so
+# what the gateway dials is whatever gives that port a reachable address:
+# Tailscale HTTPS on god and debian, plain LAN HTTP on 1070-d. The API key is the
+# gate on every one of them (`Authorization: Bearer <key>` or `X-API-Key`).
+#
+# If a watcher sets WATCHER_MCP_ALLOWED_HOSTS, the name the gateway dials has to be
+# in that list, or the watcher answers 421 before MCP is reached.
 
 name: mcp-gateway-fleet
 listen:
@@ -16,7 +21,7 @@ upstreams:
   # --- the fleet: real servers, reached over the tailnet ----------------------
   watcher_god:
     transport: http
-    url: https://god.tailnet.ts.net:8443/mcp
+    url: https://god.tail8977ff.ts.net/mcp
     headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
     ttl: 30
     policy:
@@ -25,7 +30,9 @@ upstreams:
 
   watcher_1070d:
     transport: http
-    url: https://1070-d.tailnet.ts.net:8443/mcp
+    # LAN address, plain HTTP: Tailscale or a trusted switch is the only thing
+    # between a caller and this box, so the bearer key is not optional.
+    url: http://192.168.2.20:8000/mcp
     headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
     ttl: 30
     policy:
@@ -34,7 +41,10 @@ upstreams:
 
   watcher_debian:
     transport: http
-    url: https://debian.tailnet.ts.net:8443/mcp
+    url: https://debian.tail8977ff.ts.net/mcp
+    # Tailscale serves these certs from its own root. If the tailnet root CA is
+    # not in this machine's trust store, point verify at it instead of disabling
+    # the check: verify: "C:/path/to/tailscale-root-ca.pem"
     headers: {Authorization: "Bearer ${WATCHER_DEBIAN_KEY}"}
     ttl: 30
     policy:

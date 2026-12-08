@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .aliasing import TARGET
 from .config import AliasSpec, ConfigError, GatewayConfig, UpstreamSpec, load_config
+from .diagnostics import explain_failure
 from .policy import ToolPolicy
 from .upstreams import build_gateway, client_factory
 
@@ -71,6 +72,10 @@ async def _print_tools(config: GatewayConfig) -> int:
         except Exception as exc:  # noqa: BLE001 - reporting is the whole point
             failures += 1
             print(f"  {name}: UNREACHABLE ({spec.transport}) {type(exc).__name__}: {exc}")
+            # the MCP client gives one message for every transport failure, so ask
+            # the transport itself: a wrong key and a sleeping machine look the same
+            if why := explain_failure(spec):
+                print(f"    probe says: {why}")
             continue
         advertised[name] = names
 
@@ -97,12 +102,6 @@ async def _print_tools(config: GatewayConfig) -> int:
                 print(f"      hidden by expose: {', '.join(hidden)}")
 
     return failures
-
-
-def _matches(name: str, glob: str) -> bool:
-    from fnmatch import fnmatch
-
-    return fnmatch(name, glob)
 
 
 def main(argv: list[str] | None = None) -> int:
