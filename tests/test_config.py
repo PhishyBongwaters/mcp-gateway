@@ -290,7 +290,7 @@ def test_the_fleet_example_is_valid_config():
     for member in fleet.members:
         assert cfg.upstreams[member].policy.default == "deny"
     assert "run" in cfg.upstreams["watcher_god"].policy.allow
-    assert "run" in cfg.upstreams["watcher_1070d"].policy.allow
+    assert cfg.upstreams["watcher_1070d"].policy.allow == ["*"], "1070-d is the open box"
     assert "run" not in cfg.upstreams["watcher_debian"].policy.allow
 
     denied = [rule.tool for rule in cfg.arg_rules if rule.deny]
@@ -308,4 +308,4 @@ def test_the_mixed_example_is_valid_config():
     assert isinstance(cfg.upstreams["watchers"], AliasSpec)
     assert sorted(cfg.upstreams["watchers"].targets) == ["1070d", "god"]
     assert cfg.upstreams["easy"].url == "http://127.0.0.1:8100/mcp"
-    assert [rule.tool for rule in cfg.arg_rules] == ["watchers_run", "easy_*"], "both classes are guarded by name"
+    assert [rule.tool for rule in cfg.arg_rules] == ["watchers_run", "easy_echo"], "both classes are guarded by name"

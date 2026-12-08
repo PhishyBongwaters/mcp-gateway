@@ -1,16 +1,18 @@
-# Two different servers behind one endpoint: the watcher fleet plus an easy-mcp
-# instance. Start easy-mcp first - it is its own process, the gateway only talks
-# to its URL:
+# Two different servers behind one endpoint: two watcher-mcp instances plus an
+# easy-mcp instance. The alias is only for the watchers - easy-mcp has tools no
+# other upstream has, so it keeps its own namespace and no `target` argument.
+# Start easy-mcp first; it is its own process and the gateway only talks to its URL:
 #
-#   python -m easy_mcp --config mcp.yml        # MCP_TOKEN=<the token below>
+#   python -m easy_mcp --config mcp.yml          # MCP_TOKEN=<the token below>
 #   mcp-gateway -c examples/gateway.mixed.yaml run
 #
-# One client connection now sees the fleet's watcher tools with a `target`
-# argument and easy-mcp's tools without one. `watchers_ping` and `easy_ping` are
-# different tools with the same job on different boxes.
+# One client connection sees the watchers' tools with a `target` argument and
+# easy-mcp's tools without one. `watchers_ping` and `easy_ping` are two different
+# tools doing the same job on different boxes.
 name: mixed
 listen:
   host: 127.0.0.1
+  # Not 8000: the watchers are on 8000, and so is easy-mcp until you move it.
   port: 8080
 
 upstreams:
@@ -18,11 +20,13 @@ upstreams:
     transport: http
     url: https://god.tail8977ff.ts.net/mcp
     headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
+    policy: {default: deny, allow: ["read_*", "file_*", "system_snapshot", "ping"]}
 
   watcher_1070d:
     transport: http
-    url: http://192.168.2.20:8000/mcp
+    url: https://1070-d.tail8977ff.ts.net/mcp
     headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
+    policy: {default: deny, allow: ["*"]}
 
   watchers:
     transport: alias
@@ -30,23 +34,36 @@ upstreams:
     expose:
       god: ["read_*", "file_*", "system_snapshot", "ping"]
       1070d: ["*"]
+    # An unnamed call lands on 1070d, the box whose expose list is open. Leave this
+    # out if forgetting `target` should be an error instead, which is the default.
     default_target: 1070d
-    timeout: 2
+    # Both watchers are reached over the tailnet; give them more than a couple of
+    # seconds, and remember a target that is down makes the whole tool disappear.
+    ttl: 60
 
   easy:
     transport: http
-    url: http://127.0.0.1:8100/mcp          # easy-mcp's default port is 8000: move it
+    url: http://127.0.0.1:8100/mcp      # easy-mcp listens on 8000 until mcp.yml says otherwise
     headers: {Authorization: "Bearer ${EASY_MCP_TOKEN}"}
     policy:
       default: allow
-      deny: ["run"]                        # whatever command-runner easy-mcp was told to expose
+      # Its stock mcp.yml only exposes ping, echo and health_check, so allowing
+      # everything is honest here. The moment you add a tool whose `command:` does
+      # something, name it in deny or gate its argument below.
+      deny: []
 
 arg_rules:
+  # Names on this level are the published ones: watchers_run is one tool no matter
+  # which machine the call goes to, so one rule covers both targets.
   - tool: watchers_run
     arg: command
     contains: ["shutdown", "diskpart", "format "]
+    deny: false
     reason: not from a remote chat
-  - tool: easy_*
-    arg: url
-    contains: ["file://", "169.254."]
-    reason: no filesystem or link-local fetches through this gateway
+  # easy-mcp's echo tool substitutes {message} into an argv list, so a shell
+  # metacharacter is harmless there. This rule is for the case that matters: the
+  # message becoming an option, or a command, if the template ever changes.
+  - tool: easy_echo
+    arg: message
+    contains: ["python -c", "python3 -c", "powershell "]
+    reason: the message is an argument, not a command

@@ -126,24 +126,30 @@ prefix is applied:
 
 ## A fleet of the same server
 
-Three instances of one server advertise 25 identical tools each. Namespacing
-them gives you 75 tools whose names differ only by hostname, and the model has
+Three instances of one server advertise the same tool list. Namespacing them
+gives you those tools three times over, the names differing only by hostname,
+and the model has
 to read all of them to decide where a call goes. `transport: alias` publishes
 each tool **once** and adds one required argument, `target`, whose enum is the
 fleet. The gateway strips that argument before forwarding, so the upstream sees
 exactly the call it would have seen directly.
 
-Each watcher binds `127.0.0.1:8000` on its own box, so the `url` is whatever
-gives that port a reachable address — a Tailscale address, or a LAN one — and the
-API key rides in `headers`. If the watcher sets `WATCHER_MCP_ALLOWED_HOSTS`, the
+Each watcher listens on `:8000` on its own box, so the `url` is whatever gives
+that port a reachable address — `tailscale serve` maps
+`https://<host>.<tailnet>.ts.net` to `localhost:8000`, which is one HTTPS
+endpoint per box with a real certificate and no plaintext key crossing the wire.
+The API key rides in `headers`; a `401` with no key is what a healthy watcher
+looks like from the outside. If the watcher sets `WATCHER_MCP_ALLOWED_HOSTS`, the
 name in the `url` has to appear in that list or the watcher answers 421 before
-any MCP message is read; unset, its own API key is the only gate.
+any MCP message is read; unset, its own API key is the only gate. And since the
+watchers own `:8000` on every box including the one the gateway runs on, put the
+gateway's own `listen.port` somewhere else.
 
 ```yaml
 upstreams:
-  watcher_god:  {transport: http, url: "https://god.tailnet.ts.net:8443/mcp",
+  watcher_god:  {transport: http, url: "https://god.tailnet.example/mcp",
                  headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}}
-  watcher_lab:  {transport: http, url: "https://lab.tailnet.ts.net:8443/mcp",
+  watcher_lab:  {transport: http, url: "https://lab.tailnet.example/mcp",
                  headers: {Authorization: "Bearer ${WATCHER_LAB_KEY}"}}
 
   watchers:

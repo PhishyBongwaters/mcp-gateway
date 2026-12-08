@@ -4,10 +4,11 @@
 # `watchers_run` with target: god | 1070d | debian instead of three near-identical
 # servers whose tools differ only by a hostname prefix.
 #
-# Each watcher binds 127.0.0.1:8000 on its own box (WATCHER_MCP_BIND / PORT), so
-# what the gateway dials is whatever gives that port a reachable address:
-# Tailscale HTTPS on god and debian, plain LAN HTTP on 1070-d. The API key is the
-# gate on every one of them (`Authorization: Bearer <key>` or `X-API-Key`).
+# Every watcher listens on :8000 on its own box (WATCHER_MCP_BIND / PORT), and all
+# three answer over their tailnet name, so one transport reaches the whole fleet:
+# `tailscale serve` gives each box https://<host>.tail8977ff.ts.net -> localhost:8000.
+# A 401 with no key is the healthy answer; the API key is the gate on every one of
+# them (`Authorization: Bearer <key>` or `X-API-Key`).
 #
 # If a watcher sets WATCHER_MCP_ALLOWED_HOSTS, the name the gateway dials has to be
 # in that list, or the watcher answers 421 before MCP is reached.
@@ -15,7 +16,12 @@
 name: mcp-gateway-fleet
 listen:
   host: 127.0.0.1
-  port: 8000
+  # Not 8000: that is watcher-mcp's port on every box in the fleet, including the
+  # one the gateway runs on. Loopback is the default because the gateway has no
+  # authentication of its own yet (Slice 3): widening host to 0.0.0.0 hands every
+  # watcher's `run` to anything that can reach the port. Reach it from other
+  # machines with a tailnet address rather than a public one.
+  port: 8080
 
 upstreams:
   # --- the fleet: real servers, reached over the tailnet ----------------------
@@ -26,31 +32,62 @@ upstreams:
     ttl: 30
     policy:
       default: deny
-      allow: ["run", "read_file", "file_*", "process_find", "system_snapshot", "service_status", "job_*", "ping"]
+      # Run things, read things, watch jobs. No write_file and no shell_*: an
+      # interactive shell and a blind write are a different decision than one
+      # chat turn. read_file / file_* already cover the reading half.
+      allow:
+        - "ping"
+        - "run"
+        - "run_detached"
+        - "job_*"            # start / poll / wait / list / kill
+        - "read_file"
+        - "read_text"
+        - "file_*"           # tail / search / info
+        - "process_find"
+        - "system_snapshot"
+        - "service_status"
+        - "torrent_status"
+        - "seed_time"
+        # - "shell_*"        # uncomment for persistent shells
+        # - "write_file"
 
   watcher_1070d:
     transport: http
-    # LAN address, plain HTTP: Tailscale or a trusted switch is the only thing
-    # between a caller and this box, so the bearer key is not optional.
-    url: http://192.168.2.20:8000/mcp
+    url: https://1070-d.tail8977ff.ts.net/mcp
+    # Also answers on the LAN (http://192.168.2.20:8000/mcp) and on the tailnet
+    # address (http://100.119.58.122:8000/mcp). Plain HTTP is fine inside the
+    # tailnet, and loopback is cheaper when the gateway runs on this box; HTTPS
+    # here just means one shape for all three members and no plaintext key.
     headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
     ttl: 30
     policy:
       default: deny
-      allow: ["run", "read_file", "file_*", "process_find", "system_snapshot", "service_status", "job_*", "ping"]
+      # The workhorse box: everything this watcher advertises is allowed.
+      allow: ["*"]
 
   watcher_debian:
     transport: http
     url: https://debian.tail8977ff.ts.net/mcp
-    # Tailscale serves these certs from its own root. If the tailnet root CA is
-    # not in this machine's trust store, point verify at it instead of disabling
-    # the check: verify: "C:/path/to/tailscale-root-ca.pem"
+    # HTTPS only: this box has the 443 serve mapping and no tailnet :8000 one, so
+    # 100.74.78.5:8000 refuses. Tailscale serves that cert from its own root; if
+    # the tailnet CA is not in this machine's trust store, point verify at it
+    # rather than disabling the check: verify: "C:/path/to/tailscale-root-ca.pem"
     headers: {Authorization: "Bearer ${WATCHER_DEBIAN_KEY}"}
     ttl: 30
     policy:
       default: deny
-      # no run, no write_file, no shell_*: this box is only ever read from
-      allow: ["read_file", "file_*", "process_find", "system_snapshot", "ping"]
+      # no run, no write_file, no shell_*, no job_start: this box is only ever
+      # read from. The alias narrows this list further for clients (see expose).
+      allow:
+        - "ping"
+        - "read_file"
+        - "read_text"
+        - "file_*"
+        - "process_find"
+        - "system_snapshot"
+        - "service_status"
+        - "torrent_status"
+        - "seed_time"
 
   # --- the surface clients actually see --------------------------------------
   watchers:
@@ -89,9 +126,6 @@ upstreams:
   #   transport: http
   #   url: http://127.0.0.1:8100/mcp
   #   headers: {Authorization: "Bearer ${EASY_MCP_TOKEN}"}
-  #   policy:
-  #     default: allow
-  #     deny: ["run"]
 
 # Top-level rules name published tools, because the gateway is what checks them.
 # This is the layer that decides what `watchers_run` may execute.
