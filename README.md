@@ -30,7 +30,9 @@ uv pip install -e ".[dev]"
 `-c path/to/config.yaml` and `--env path/to/keys.env` go **before** the
 subcommand; `--env` names the `KEY=value` file that fills `${VAR}` references the
 process environment does not, and the default is `.env` beside the config. Point a
-real client at it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`.
+real client at it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`
+— the default `gateway.yaml` listens on 8000, which is watcher-mcp's port on every box
+in this fleet, so move it before starting a gateway on a watcher box.
 
 `mcp-gateway tools` connects to everything and prints the two lists that matter
 — what the endpoint publishes, and what each backend actually offers. The gap
@@ -106,15 +108,16 @@ is how you say empty was intended. Expansion covers `url`, `command`, `args`,
 error names the file, the upstream and the field.
 
 The values come from the process environment first and a `KEY=value` file second:
-`.env` in the config's own directory, or the file named by `--env`. Usually no new
-secrets file is needed — on a box that already runs a watcher, put the gateway's
-config next to that watcher's `.env` and write `Bearer ${WATCHER_MCP_API_KEY}` for
-the member that lives there. The environment beats the file, so an explicit
-`WATCHER_GOD_KEY=…` still wins. The file is read plainly on purpose: everything
-after the first `=` is the value, one layer of matching quotes is removed, lines
-that are not `NAME=value` are skipped (the upstream's own `.env` is full of keys
-this gateway never asks for), and a value is never expanded again, so a token
-containing `${…}` stays itself.
+`.env` in the config's own directory, or the file named by `--env` — one file, and
+`--env` replaces the default rather than adding to it. Usually no new secrets file is
+needed — on a box that already runs a watcher, put the gateway's config next to that
+watcher's `.env` and write `Bearer ${WATCHER_MCP_API_KEY}` for the member that lives
+there; keys for members on other boxes are not there and have to be written. The
+environment beats the file, so an explicit `WATCHER_GOD_KEY=…` still wins. The file is
+read plainly on purpose: everything after the first `=` is the value, one layer of
+matching quotes is removed, lines that are not `NAME=value` are skipped (the upstream's
+own `.env` is full of keys this gateway never asks for), and a value is never expanded
+again, so a token containing `${…}` stays itself.
 
 ## Tool policy
 
@@ -140,12 +143,11 @@ prefix is applied:
 ## A fleet of the same server
 
 Three instances of one server advertise the same tool list. Namespacing them
-gives you those tools three times over, the names differing only by hostname,
-and the model has
-to read all of them to decide where a call goes. `transport: alias` publishes
-each tool **once** and adds one required argument, `target`, whose enum is the
-fleet. The gateway strips that argument before forwarding, so the upstream sees
-exactly the call it would have seen directly.
+gives you those tools three times over, the names differing only by hostname, and
+the model has to read all of them to decide where a call goes. `transport: alias`
+publishes each tool **once** and adds one required argument, `target`, whose enum
+is the fleet. The gateway strips that argument before forwarding, so the upstream
+sees exactly the call it would have seen directly.
 
 Each watcher listens on `:8000` on its own box, so the `url` is whatever gives
 that port a reachable address — `tailscale serve` maps
@@ -193,10 +195,18 @@ hides per target:
 ```
   watchers: alias over god (watcher_god), lab (watcher_lab)
     2 tools published, each with a required target argument
-    god: 2 advertised, 2 reachable on this target
-    lab: 2 advertised, 1 reachable on this target
-      hidden by expose: run
+    god: 2 advertised, 2 past policy, 2 reachable on target
+    lab: 2 advertised, 1 past policy, 1 reachable on target
+      hidden by policy: write_file
+      hidden by expose: read_text
 ```
+
+The two layers answer different questions, and both apply to an aliased call.
+`policy` is what a box may do: a member denied a tool is dropped from that tool's
+`target` enum, so a read-only member cannot be aimed at through the fleet — it is
+not merely hidden, and passing its label anyway is refused. `expose` is what the
+surface advertises, so `watchers_run` can exist while one machine is excluded
+from it. A member must clear both for a tool to appear for that target.
 
 ## Argument policy
 
@@ -248,6 +258,74 @@ gateway dials, never one it starts, so easy-mcp runs first —
 `python -m easy_mcp --config mcp.yml` — and the arg rules in that file show one
 policy layer guarding both classes at once, by published name.
 
+## Running it as a service
+
+The gateway is one process on one machine, and that machine has to reach every
+upstream and be reachable by the clients. Pick the always-on box rather than the one
+you are typing on: on this fleet that is 1070-d, which dials its own watcher over
+loopback and the other two over the tailnet.
+
+Keep the listener on loopback. The gateway has no authentication of its own yet
+(Slice 3), so `0.0.0.0` is not "exposed, will add auth later", it is every watcher's
+`run` handed to whatever can route to the port. Reach other machines with tailscale's
+TLS instead, the same way watcher-mcp is already reached:
+
+```yaml
+listen: {host: 127.0.0.1, port: 9000}    # in gateway.yaml
+```
+
+```bash
+tailscale serve --https=9443 http://127.0.0.1:9000
+# clients: https://1070-d.tail8977ff.ts.net:9443/mcp
+```
+
+Check what the box already answers before picking either number: `tailscale serve
+status` shows 443 and 17493 taken on 1070-d, watcher-mcp owns 8000 on every box, and
+8080 is the local model server on god. Nothing here should face the public internet
+before Slice 3 exists; who may connect over the tailnet is a Tailscale ACL question,
+which is the only access control in place today.
+
+As a systemd user unit, mirroring how watcher-mcp already runs on that box. Install
+first, so the paths in the unit exist:
+
+```bash
+cd ~/mcp-gateway && uv venv --python 3.13 && uv pip install -e .
+```
+
+```ini
+# ~/.config/systemd/user/mcp-gateway.service
+[Unit]
+Description=mcp-gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/phishy/mcp-gateway
+ExecStart=/home/phishy/mcp-gateway/.venv/bin/python -m gateway -c gateway.yaml run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+loginctl enable-linger $USER            # keep user units up with nobody logged in
+systemctl --user daemon-reload
+systemctl --user enable --now mcp-gateway
+journalctl --user -u mcp-gateway -f
+```
+
+`-c` goes before `run`. Secrets come from `.env` beside `gateway.yaml`, so the unit
+needs no `EnvironmentFile`; a stdio upstream launched by the gateway inherits the
+unit's environment, not the keys from that file, because they are only in scope while
+the config is being read.
+
+Before starting it, run `mcp-gateway -c gateway.yaml tools` by hand: it names which
+member answered, which one 401'd, and which one is asleep, and it exits nonzero when
+one is unreachable, so it works as a pre-flight check.
+
 ## Layout
 
 ```
@@ -262,7 +340,7 @@ src/gateway/
   upstreams.py                ProxyProvider per upstream, alias per fleet
   diagnostics.py              why an upstream is unreachable, in words
   __main__.py                 run | tools
-tests/                        77 tests, incl. live HTTP and live stdio upstreams
+tests/                        87 tests, incl. live HTTP and live stdio upstreams
 examples/                     calc (stdio), echo (http), client_probe
 legacy/                       the first attempt, archived; see legacy/README.md
 ```

@@ -13,7 +13,7 @@ name: mixed
 listen:
   host: 127.0.0.1
   # Not 8000: the watchers are on 8000, and so is easy-mcp until you move it.
-  port: 8080
+  port: 9000
 
 upstreams:
   watcher_god:

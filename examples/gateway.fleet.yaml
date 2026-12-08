@@ -13,10 +13,10 @@
 # If a watcher sets WATCHER_MCP_ALLOWED_HOSTS, the name the gateway dials has to be
 # in that list, or the watcher answers 421 before MCP is reached.
 #
-# The ${VAR}s below come from the environment, or from the .env next to this file.
-# On the box that also runs a watcher there is usually nothing to write: put this
-# file beside that watcher's own .env, dial the local member over loopback, and use
-# the variable name that file already uses -
+# The ${VAR}s below come from the environment, or from one .env file: the one named by
+# --env, or `.env` beside this config. The local member's key is already on the box that
+# runs it, under the name that watcher uses, so dial it over loopback and read that
+# name rather than copying it:
 #
 #   watcher_1070d:
 #     url: http://127.0.0.1:8000/mcp
@@ -28,21 +28,25 @@
 #   1070-d   /home/phishy/watcher-mcp/.env
 #   debian   /home/phishy/watcher-mcp/.env
 #
-# so a gateway on 1070-d gets its local member's key for free with
-# `--env /home/phishy/watcher-mcp/.env`. The other two still need their own keys,
-# because nothing on that box knows them. Check the whole thing before serving:
-# `mcp-gateway -c <this file> tools` says which target answered, which one 401'd,
-# and which one is asleep.
+# so a gateway on 1070-d needs two new keys, not three. Only one file is read, so the
+# simplest shape is one `.env` beside this config with all three names in it, the local
+# one copied across; `--env /home/phishy/watcher-mcp/.env` works too, but then god's
+# and debian's keys have to go in that file, because naming a file replaces the default
+# one rather than adding to it.
+#
+# Check the whole thing before serving: `mcp-gateway -c <this file> tools` says which
+# target answered, which one 401'd, and which one is asleep.
 
 name: mcp-gateway-fleet
 listen:
   host: 127.0.0.1
   # Not 8000: that is watcher-mcp's port on every box in the fleet, including the
-  # one the gateway runs on. Loopback is the default because the gateway has no
-  # authentication of its own yet (Slice 3): widening host to 0.0.0.0 hands every
-  # watcher's `run` to anything that can reach the port. Reach it from other
-  # machines with a tailnet address rather than a public one.
-  port: 8080
+  # one the gateway runs on, and 8080 is the local model server on god. Loopback is
+  # the default because the gateway has no authentication of its own yet (Slice 3):
+  # widening host to 0.0.0.0 hands every watcher's `run` to anything that can reach
+  # the port. Reach it from other machines with a tailnet address rather than a
+  # public one - see "Running it as a service" in the README.
+  port: 9000
 
 upstreams:
   # --- the fleet: real servers, reached over the tailnet ----------------------
