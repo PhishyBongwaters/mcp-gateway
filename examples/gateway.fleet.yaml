@@ -123,6 +123,11 @@ upstreams:
       watcher_god: god
       watcher_1070d: 1070d
       watcher_debian: debian
+    # Members need not offer the same tools, and these three do not: `tl_login_status`
+    # exists only on 1070-d because that is the box where the check can be performed.
+    # The surface is the union, and each tool's `target` enum lists only the members
+    # that offer it and are allowed to - watchers_tl_login_status has exactly one
+    # target, watchers_run lists only the members whose policy allows running.
     # Per-target globs, matched against each watcher's own tool names. Written to
     # restrict one machine, so a target with no entry keeps everything its own
     # policy allowed.

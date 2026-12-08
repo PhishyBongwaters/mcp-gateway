@@ -176,9 +176,13 @@ upstreams:
 
 Members stay hidden behind the alias unless listed in `own_namespace`, so the
 surface stays one row per tool. `default_target` makes `target` optional and
-says so in the schema. An unreachable member drops out of the enum instead of
-turning the endpoint into an error, and schema drift between members is logged
-rather than silently averaged.
+says so in the schema. Members need not offer the same tools — the surface is
+the union, and each tool's `target` enum lists only the members that offer it
+*and* are allowed to run it, so a check only one box can perform has exactly one
+target. An unreachable member drops out of the enum instead of turning the
+endpoint into an error. Where members advertise different schemas for one tool,
+one of them is published (the first by target name) and the disagreement is
+logged, because a silent average of two schemas is a bug nobody can find.
 
 Members are read at the same time, and `timeout` is the budget for one member's
 `tools/list` — connecting included. That matters more here than elsewhere: a call

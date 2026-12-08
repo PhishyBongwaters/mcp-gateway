@@ -1,10 +1,12 @@
 """Alias providers: one tool surface, several upstreams, explicit target.
 
-Three instances of the same server advertise the same tools, so plain prefixing
-multiplies the list and leaves the model guessing which hostname a name implies.
-An :class:`~gateway.config.AliasSpec` instead publishes each tool once with an
-extra required ``target`` argument whose enum is the fleet, then strips that
-argument and forwards the rest to the chosen upstream.
+Three instances of one server, prefixed, are three copies of the tool list with
+names differing only by hostname, and the model has to read all of them to decide
+where a call goes. An :class:`~gateway.config.AliasSpec` instead publishes each tool
+once with an extra required ``target`` argument, then strips that argument and
+forwards the rest to the chosen upstream. The enum for a tool is the members that
+offer it and whose policy permits it, so members need not agree on the tool list: a
+check only one box can perform has exactly one legal target.
 
 Each published tool is an :class:`AliasTool`, a :class:`ProxyTool` whose backend
 is chosen when the call arrives. That keeps every part of FastMCP's proxy path
