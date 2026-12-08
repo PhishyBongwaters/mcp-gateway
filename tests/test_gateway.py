@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 import uvicorn
-from conftest import names, payload
 from fastmcp import FastMCP
 from fastmcp.utilities.tests import find_available_port
 
+from conftest import names, payload
 from gateway.config import GatewayConfig, PolicySpec, UpstreamSpec
 from gateway.upstreams import build_gateway
 
@@ -53,13 +53,14 @@ def serve_http(app) -> tuple[int, threading.Thread]:
 async def gateway():
     port, _thread = serve_http(echo_server().http_app(path="/mcp"))
     config = GatewayConfig(
-        cache_ttl=None,
+        name="test-gateway",
         upstreams={
             "echo": UpstreamSpec(
                 name="echo",
                 transport="http",
                 url=f"http://127.0.0.1:{port}/mcp",
                 policy=PolicySpec(default="allow", deny=["rev*"]),
+                ttl=None,
             ),
             "calc": UpstreamSpec(
                 name="calc",
@@ -67,6 +68,7 @@ async def gateway():
                 command=sys.executable,
                 args=[str(REPO / "examples" / "calc_server.py")],
                 policy=PolicySpec(default="deny", allow=["add"]),
+                ttl=None,
             ),
         },
     )
@@ -98,5 +100,25 @@ def test_the_shipped_config_file_parses():
 
     config = load_config(REPO / "gateway.yaml")
     assert set(config.upstreams) == {"calc", "echo"}
-    assert config.upstreams["calc"].policy.allow == ("add",)
-    assert config.upstreams["echo"].policy.deny == ("rev*",)
+    assert config.upstreams["calc"].policy.allow == ["add"]
+    assert config.upstreams["echo"].policy.deny == ["rev*"]
+    assert config.upstreams["calc"].ttl == 60
+    assert [(rule.tool, rule.arg) for rule in config.upstreams["calc"].policy.args] == [("add", "a")]
+    assert [rule.tool for rule in config.arg_rules] == ["echo_say"]
+    assert (config.listen_host, config.listen_port) == ("127.0.0.1", 8000)
+
+
+def test_the_fleet_example_config_is_valid():
+    """examples/gateway.fleet.yaml is copy-paste material; it has to load."""
+    from gateway.config import load_config
+
+    config = load_config(REPO / "examples" / "gateway.fleet.yaml")
+    fleet = config.upstreams["watchers"]
+    assert fleet.transport == "alias"
+    assert sorted(fleet.targets) == ["1070d", "debian", "god"]
+    assert fleet.expose["debian"] == ["read_file", "file_*", "system_snapshot", "ping"]
+    assert fleet.default_target is None, "every call has to name a machine"
+    assert fleet.own_namespace == ("watcher_god",)
+    for member in fleet.members:
+        assert config.upstreams[member].policy.default == "deny"
+    assert [rule.tool for rule in config.arg_rules if rule.tool == "watchers_run"]

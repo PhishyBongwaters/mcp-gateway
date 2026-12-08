@@ -1,11 +1,11 @@
 # One MCP endpoint in front of several upstream MCP servers.
 # ${VAR} and ${VAR:-default} are expanded from the environment at load time.
+# A fleet of watcher-mcp instances is written up in examples/gateway.fleet.yaml.
 
-gateway:
-  name: mcp-gateway
+name: mcp-gateway
+listen:
   host: 127.0.0.1
   port: 8000
-  cache_ttl: 60        # seconds an upstream's tool list is cached; null = refetch every call
 
 upstreams:
   # stdio: the gateway owns a subprocess per session
@@ -13,9 +13,15 @@ upstreams:
     transport: stdio
     command: ${GATEWAY_PYTHON:-.venv/Scripts/python.exe}
     args: ["examples/calc_server.py"]
+    ttl: 60                # seconds to cache this upstream's tool list; 0 = refetch every call
     policy:
       default: deny
       allow: ["add"]          # allow-list: secret_internal stays invisible and uncallable
+      args:                   # argument rules, matched at call time, names written bare
+        - tool: add
+          arg: a
+          equals: "0"         # values are compared as text, so quote the number
+          reason: zero is not a number to add here
 
   # http: the gateway is a streamable-HTTP client
   echo:
@@ -24,3 +30,10 @@ upstreams:
     policy:
       default: allow
       deny: ["rev*"]          # deny wins over default-allow
+
+# Top-level rules are checked by the gateway itself, so they name published tools.
+arg_rules:
+  - tool: echo_say
+    arg: text
+    contains: ["<|"]          # keep injection markers out
+    deny: true

@@ -5,12 +5,16 @@ file; the gateway merges their tools into one list and routes each call to the
 backend that owns it.
 
 ```
-MCP client  ──▶  http://127.0.0.1:8000/mcp  ──▶  calc   (stdio subprocess)
-                                          └──▶  echo   (streamable HTTP)
+MCP client  ──▶  http://127.0.0.1:8000/mcp  ──▶  calc      (stdio subprocess)
+                                           ├──▶  echo      (streamable HTTP)
+                                           └──▶  watchers  (three watcher-mcp
+                                                           instances, one tool
+                                                           row each, picked by
+                                                           name)
 ```
 
-Status: **Slice 0 works** — aggregation, namespacing, routing over both
-transports, and policy filtering, with tests. No auth yet, on purpose.
+Status: **aggregation, tool policy, argument policy and the fleet surface
+work**, with tests. No auth in front of the gateway yet, on purpose.
 
 ## Run it
 
@@ -23,76 +27,200 @@ uv pip install -e ".[dev]"
 .venv\Scripts\python.exe examples/client_probe.py       # terminal 3: a client
 ```
 
-`mcp-gateway tools` prints what the gateway would expose *and* what each
-upstream advertises, so the gap between them is exactly what your policy hides:
+`-c path/to/config.yaml` goes **before** the subcommand. Point a real client at
+it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`.
+
+`mcp-gateway tools` connects to everything and prints the two lists that matter
+— what the endpoint publishes, and what each backend actually offers. The gap
+between them is your policy, and it exits nonzero when an upstream is
+unreachable, so it doubles as a pre-flight check:
 
 ```
-2 tools exposed by mcp-gateway
+1 tools exposed by mcp-gateway
+
   calc_add
-  echo_say
-per upstream:
-  calc: 2 advertised, 1 exposed
-    hidden by policy: secret_internal
-```
 
-Point a real client at it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`.
+per upstream:
+  calc: 2 advertised, 1 past policy, 1 on its own namespace
+    hidden by policy: secret_internal
+  echo: UNREACHABLE (http) RuntimeError: Client failed to connect: ...
+```
 
 ## Config
 
-`gateway.yaml` — `${VAR}` and `${VAR:-default}` expand from the environment at
-load time, so secrets stay out of the file.
+`gateway.yaml`, a flat document, with `${VAR}` and `${VAR:-fallback}` expanded
+from the environment at load time so secrets stay out of the file:
 
 ```yaml
+name: mcp-gateway
+listen: {host: 127.0.0.1, port: 8000}
+
 upstreams:
   calc:
     transport: stdio
     command: python
     args: ["examples/calc_server.py"]
+    ttl: 60                        # cache this upstream's tool list; 0 refetches
     policy: {default: deny, allow: ["add"]}
 
   echo:
     transport: http
     url: "${ECHO_URL:-http://127.0.0.1:8001/mcp}"
+    headers: {Authorization: "Bearer ${ECHO_TOKEN}"}
     policy: {default: allow, deny: ["rev*"]}
+
+arg_rules:                         # the gateway checks these, so use published names
+  - tool: echo_say
+    arg: text
+    contains: ["<|"]
 ```
 
-Policy rules, matched against the upstream's own tool names before the
-`<upstream>_` prefix is applied:
+Unknown keys are errors, not suggestions: a misspelled `alow` fails at load with
+the key it did not recognise and what it expected.
+
+## Tool policy
+
+Matched against each upstream's **own** tool names, before the `<upstream>_`
+prefix is applied:
 
 - `default: allow` exposes everything unless `deny` matches; `default: deny`
-  exposes only what `allow` matches.
+  exposes only what `allow` matches. Writing `allow` while `default: allow` is
+  rejected, because a written-out allow list that hides nothing is a config that
+  reads like a lockdown and isn't one.
 - `deny` always wins.
-- Hiding happens in two places on purpose: the tool is absent from `tools/list`
-  **and** refused by name at `tools/call`, because a client can call a tool it
-  was never shown.
+- Hiding happens in two places deliberately: the tool is absent from
+  `tools/list` **and** refused by name at `tools/call`, because a client can
+  call a tool it was never shown.
+- Upstream credentials are the gateway's to inject, never relayed from the
+  caller (`forward_incoming_headers=False`).
+- `verify` takes `false` or a CA file for https upstreams whose certificate
+  your trust store doesn't already hold — a Tailscale Serve address, usually.
 - A tool with no explicit `description`/annotations is passed through as-is.
   ChatGPT treats anything not marked `readOnlyHint` as a write and prompts to
   confirm, so annotations are UX, not decoration.
 
+## A fleet of the same server
+
+Three instances of one server advertise 25 identical tools each. Namespacing
+them gives you 75 tools whose names differ only by hostname, and the model has
+to read all of them to decide where a call goes. `transport: alias` publishes
+each tool **once** and adds one required argument, `target`, whose enum is the
+fleet. The gateway strips that argument before forwarding, so the upstream sees
+exactly the call it would have seen directly.
+
+```yaml
+upstreams:
+  watcher_god:  {transport: http, url: "https://god.tailnet.ts.net:8443/mcp",
+                 headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}}
+  watcher_lab:  {transport: http, url: "https://lab.tailnet.ts.net:8443/mcp",
+                 headers: {Authorization: "Bearer ${WATCHER_LAB_KEY}"}}
+
+  watchers:
+    transport: alias
+    alias_of: {watcher_god: god, watcher_lab: lab}   # member upstream: client label
+    expose: {lab: ["read_*"]}                        # per target, matched on bare names
+    own_namespace: [watcher_god]                     # also reachable as watcher_god_run
+```
+
+Members stay hidden behind the alias unless listed in `own_namespace`, so the
+surface stays one row per tool. `default_target` makes `target` optional and
+says so in the schema. An unreachable member drops out of the enum instead of
+turning the endpoint into an error, and schema drift between members is logged
+rather than silently averaged.
+
+Members are read at the same time, and `timeout` is the budget for one member's
+`tools/list` — connecting included. That matters more here than elsewhere: a call
+resolves through the merged view, so a machine whose tailnet address accepts a TCP
+connection and then says nothing would otherwise stall every listing and every
+call. `timeout: 1.5` cuts such a member off; `ttl` decides how often the fleet is
+re-read, and `ttl: 0` re-reads it for every call, which is what you want while the
+fleet is being rolled out.
+
+`mcp-gateway -c examples/gateway.fleet.yaml tools` reports both layers of
+hiding — what each member's own `policy` hides, and what the alias's `expose`
+hides per target:
+
+```
+  watchers: alias over god (watcher_god), lab (watcher_lab)
+    2 tools published, each with a required target argument
+    god: 2 advertised, 2 reachable on this target
+    lab: 2 advertised, 1 reachable on this target
+      hidden by expose: run
+```
+
+## Argument policy
+
+Hiding tools cannot protect a machine you deliberately allowed through.
+`arg_rules` are checked by the gateway **before any backend is touched**, and
+they name **published** tools, because the gateway is the thing that sees the
+call:
+
+```yaml
+arg_rules:
+  - tool: watchers_run
+    arg: command
+    contains: ["rm -rf /", "mkfs"]     # deny is the default direction
+    reason: destructive to the point of no return
+
+  - tool: watchers_read_file
+    arg: path
+    match: "/var/log/*"
+    deny: false                        # a requirement, not a refusal
+```
+
+- `match` is fnmatch, `equals` compares text (values are stringified: `0`,
+  `true`), `contains` is a substring list. `arg` is a dotted path — `filter.host`,
+  or `$` for the whole argument object. Note fnmatch's `*` crosses `/`, so
+  `/var/log/*` also matches `/var/log/../../etc/passwd`; for path arguments,
+  `contains` or a canonical-path check upstream is the sharper tool.
+- One `deny: false` rule makes that shape the only accepted one for the tool;
+  several of them are alternatives.
+- A refusal is an MCP tool error, so the model reads it and can retry within
+  bounds: `watchers_run refused by gateway policy: ... contains 'rm -rf /',
+  destructive to the point of no return`.
+- `upstreams.<name>.policy.args` takes the same rules written with **bare** tool
+  names and gains the right prefix at build time, which is how a rule reaches
+  `watchers_run` when the upstream is named `watcher_god`. Since fleet members
+  share a published name, such a rule guards every target — restricting one
+  machine is the job of `expose`.
+- An alias's own `policy` block is only for `policy.args`: it has no tool list of
+  its own to filter, so `allow`/`deny`/`default` there is a config error rather
+  than a no-op.
+
+`examples/gateway.fleet.yaml` is the full worked version: three watchers, one
+box that is only ever read from, and the deny list that keeps `watchers_run` out
+of disaster territory.
+
 ## Layout
 
 ```
-gateway.yaml              upstreams + policy
+gateway.yaml                  upstreams + policy
+examples/gateway.fleet.yaml   three watcher-mcp instances behind one alias
 src/gateway/
-  config.py               load + validate; env expansion; specific errors
-  policy.py               PolicyTransform: fnmatch allow/deny on list AND get
-  upstreams.py            one ProxyProvider per upstream, namespaced by name
-  __main__.py             run | tools
-tests/                    22 tests, incl. a live HTTP + live stdio upstream
-examples/                 calc (stdio), echo (http), client_probe
-legacy/                   the first attempt, archived; see legacy/README.md
+  config.py                   load + validate; env expansion; specific errors
+  policy.py                   ToolPolicy allow/deny, ArgPolicy argument rules
+  middleware.py               ArgumentPolicy: refuses calls at tools/call
+  aliasing.py                 AliasProvider/AliasTool: one surface, target-routed
+  upstreams.py                ProxyProvider per upstream, alias per fleet
+  __main__.py                 run | tools
+tests/                        59 tests, incl. live HTTP and live stdio upstreams
+examples/                     calc (stdio), echo (http), client_probe
+legacy/                       the first attempt, archived; see legacy/README.md
 ```
 
-Everything routes through FastMCP 4's `ProxyProvider` + `Namespace` transform.
-There is no hand-rolled MCP transport here and no per-user server instances:
-the gateway is one process with one tool table.
+Plain upstreams route through FastMCP 4's `ProxyProvider`. A fleet routes
+through `AliasTool`, a `ProxyTool` subclass: the proxy semantics (upstream
+errors as MCP errors, structured content, the pinned backend name) come from
+FastMCP, and the only thing added here is popping `target` and pointing the
+client factory at one member. No hand-rolled MCP transport, no per-user server
+instances: one process, one tool table.
 
 ## Deliberately not built yet
 
 | Slice | What | Note |
 | --- | --- | --- |
 | 1 | register/deregister upstreams at runtime | config-load is static today; `register_upstream` is already the seam |
-| 2 | per-user tool visibility + per-user upstream credentials | needs identity from the request context, not per-user apps |
+| 2 | per-user tool visibility + per-user upstream credentials | needs identity from the request context; the client factory is already per-operation |
 | 3 | OAuth 2.1 for ChatGPT and other hosted clients | the IdP choice lives here, not earlier |
 | — | TLS / domain | deferrable: ChatGPT's Secure MCP Tunnel reaches localhost without one |
 
@@ -102,17 +230,20 @@ Decisions already made and why:
   validator in `legacy/gateway/gateway/auth.py` is the pattern to port: JWKS,
   pinned audience, fail-closed claims. Which IdP issues the tokens is a Slice 3
   question, and MCP's `2026-07-28` spec now prefers Client ID Metadata Documents
-  over Dynamic Client Registration — Authentik supports neither CIMD nor anything
-  lighter, which is why that choice is not free.
-- **Upstream credentials are the gateway's to inject**, never relayed from the
-  caller: `ProxyClient(..., forward_incoming_headers=False)`.
+  over Dynamic Client Registration — Authentik supports neither CIMD nor
+  anything lighter, which is why that choice is not free.
+- **Routing to a machine is an argument, not a tool-name prefix.** Prefixes
+  multiply the tool table with every machine you add; `target` costs one enum
+  and keeps the model's reading load flat.
 - **SQLite before Postgres.** Nothing here needs a database yet.
 
 ## Test
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m ruff check src tests
 ```
 
 The suite spins up a real uvicorn-backed upstream and a real stdio subprocess,
-so transport and routing are exercised rather than mocked.
+and builds watcher-shaped servers in-process as fleet members, so transport,
+routing and policy are exercised rather than mocked.

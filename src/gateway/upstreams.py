@@ -1,84 +1,188 @@
+"""Turn configured upstreams into providers on one gateway server.
+
+Each upstream becomes a :class:`ProxyProvider`, which opens a session per
+operation and forwards tool calls to the backend. Providers are mounted with a
+namespace, so an upstream called ``calc`` advertising ``add`` is served as
+``calc_add``.
+
+An alias upstream (:class:`AliasSpec`) instead contributes an
+:class:`~gateway.aliasing.AliasProvider`: one tool surface shared by several
+members, with the machine chosen by argument.
+"""
+
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
 
+from fastmcp import FastMCP
 from fastmcp.client import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider
 
-from .config import GatewayConfig, UpstreamSpec
-from .policy import PolicyTransform
+from .aliasing import AliasProvider
+from .config import AliasSpec, ConfigError, GatewayConfig, UpstreamSpec
+from .middleware import ArgumentPolicy
+from .policy import ArgPolicy, ArgRule, PolicyTransform, ToolPolicy
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
+
+Factory = Callable[[UpstreamSpec], Any]
 
 
-def client_factory(spec: UpstreamSpec) -> Callable[[], Client]:
-    """Return a callable that builds a client for one upstream.
+def client_factory(spec: UpstreamSpec) -> Client:
+    """Build a client for one upstream, transport and session included.
 
-    The transport is constructed inside the closure: a stdio transport owns a
-    subprocess and cannot be shared across sessions, so each session needs its
-    own.
+    Called once per operation, not once per upstream: a ``Client`` owns a single
+    MCP session, so sharing one between concurrent calls would serialize them or
+    interleave their messages.
 
-    ``forward_incoming_headers=False`` keeps the caller's own credentials (the
-    token ChatGPT or any other client presents to *this* gateway) from being
-    relayed upstream. Upstream credentials are the gateway's to inject, not the
-    client's to supply.
+    ``headers`` carries the credentials this gateway presents *to the upstream*.
+    Incoming caller headers are deliberately not relayed
+    (``forward_incoming_headers=False``): an upstream must never see a token
+    meant for the gateway, and a client must never be able to aim the gateway at
+    a backend with a token of its choosing.
     """
+    if spec.transport == "http":
+        if not spec.url:
+            raise ConfigError(f"upstream {spec.name!r}: transport http needs a url")
+        transport = StreamableHttpTransport(
+            spec.url,
+            headers=spec.headers or None,
+            **({"verify": spec.verify} if spec.verify is not None else {}),
+        )
+    elif spec.transport == "stdio":
+        if not spec.command:
+            raise ConfigError(f"upstream {spec.name!r}: transport stdio needs a command")
+        transport = StdioTransport(
+            command=spec.command,
+            args=list(spec.args),
+            env=spec.env or None,
+            cwd=spec.cwd,
+        )
+    else:
+        raise ConfigError(f"upstream {spec.name!r}: transport {spec.transport!r} cannot be proxied directly")
 
-    def build() -> Client:
-        if spec.transport == "http":
-            transport = StreamableHttpTransport(spec.url, headers=spec.headers or None)
-        else:
-            transport = StdioTransport(
-                spec.command, spec.args, env=spec.env or None, cwd=spec.cwd
-            )
-        return ProxyClient(transport, forward_incoming_headers=False)
-
-    return build
+    kwargs: dict[str, Any] = {"forward_incoming_headers": False}
+    if spec.timeout is not None:
+        kwargs["timeout"] = spec.timeout
+    return ProxyClient(transport, **kwargs)
 
 
 def register_upstream(
-    server,
-    name: str,
-    factory: Callable[[], Client],
-    policy: PolicyTransform,
-    cache_ttl: float | None,
-) -> None:
-    """Attach one upstream to the gateway, namespaced by its name.
+    server: FastMCP,
+    spec: UpstreamSpec,
+    policy: ToolPolicy | None = None,
+    factory: Factory | None = None,
+) -> ProxyProvider:
+    """Register one upstream with its namespace and policy.
 
-    The policy transform is added to the provider, so it sees the upstream's
-    bare tool names; the namespace is applied on the way out, which is why
-    tools leave here as ``calc_add`` rather than ``add``.
+    ``factory`` is the seam for tests and for per-user credentials: it decides
+    how an :class:`UpstreamSpec` becomes a client.
     """
-    provider = ProxyProvider(factory, cache_ttl=cache_ttl)
-    provider.add_transform(policy)
-    server.add_provider(provider, namespace=name)
+    provider_kwargs = {} if spec.ttl is None else {"cache_ttl": spec.ttl}
+    build = factory or client_factory
+    # A callable, not a Client: ProxyProvider resolves it per operation.
+    provider = ProxyProvider(lambda: build(spec), **provider_kwargs)
+    provider.add_transform(PolicyTransform(policy or _tool_policy(spec)))
+    server.add_provider(provider, namespace=spec.name)
+    logger.info("registered upstream %r (%s), namespace %r", spec.name, spec.transport, spec.name)
+    return provider
 
 
-def build_gateway(config: GatewayConfig):
-    """One MCP server, one provider per registered upstream, routing by name."""
-    from fastmcp import FastMCP
+def register_alias(
+    server: FastMCP,
+    spec: AliasSpec,
+    plain: dict[str, UpstreamSpec],
+    factory: Factory | None = None,
+) -> AliasProvider:
+    """Register one aliased fleet as a single provider."""
+    members: dict[str, UpstreamSpec] = {}
+    for name in spec.members:
+        member = plain.get(name)
+        if member is None:
+            raise ConfigError(f"upstream {spec.name!r}: member {name!r} is not a defined upstream")
+        members[name] = member
 
-    server = FastMCP(
-        config.name,
-        instructions=(
-            "Tools are namespaced by the upstream service they come from. "
-            "Call a tool by its namespaced name."
-        ),
-    )
-    for name, spec in config.upstreams.items():
-        register_upstream(
-            server,
-            name,
-            client_factory(spec),
-            PolicyTransform(name, spec.policy),
-            config.cache_ttl,
-        )
-        log.info(
-            "registered upstream %s (%s, policy default=%s)",
-            name,
-            spec.transport,
-            spec.policy.default,
-        )
+    provider = AliasProvider(spec, members, factory or client_factory)
+    server.add_provider(provider)
+    labels = ", ".join(f"{label}<-{name}" for name, label in sorted(spec.alias_of.items()))
+    logger.info("registered alias %r over %s", spec.name, labels)
+    return provider
+
+
+def build_gateway(config: GatewayConfig, factory: Factory | None = None) -> FastMCP:
+    """Assemble a runnable gateway from validated configuration."""
+    server = FastMCP(name=config.name)
+
+    plain = {name: spec for name, spec in config.upstreams.items() if not isinstance(spec, AliasSpec)}
+    aliases = {name: spec for name, spec in config.upstreams.items() if isinstance(spec, AliasSpec) and spec.enabled}
+
+    # A member of an alias is reachable through the alias; only members listed in
+    # own_namespace also keep their plain <name>_<tool> surface.
+    hidden = {name for alias in aliases.values() for name in alias.members if name not in alias.own_namespace}
+
+    for name, spec in plain.items():
+        if not spec.enabled:
+            logger.info("upstream %r is disabled, skipping", name)
+            continue
+        if name in hidden:
+            logger.info("upstream %r is reachable only through its alias", name)
+            continue
+        register_upstream(server, spec, _tool_policy(spec), factory)
+
+    for alias in aliases.values():
+        register_alias(server, alias, plain, factory)
+
+    rules = collect_arg_rules(config, plain, aliases, hidden)
+    if rules:
+        server.add_middleware(ArgumentPolicy(ArgPolicy(rules)))
+        logger.info("argument policy active: %d rule(s)", len(rules))
+
     return server
+
+
+def _tool_policy(spec: UpstreamSpec) -> ToolPolicy:
+    return ToolPolicy(default=spec.policy.default, allow=tuple(spec.policy.allow), deny=tuple(spec.policy.deny))
+
+
+def collect_arg_rules(
+    config: GatewayConfig,
+    plain: dict[str, UpstreamSpec],
+    aliases: dict[str, AliasSpec],
+    hidden: set[str] | None = None,
+) -> list[ArgRule]:
+    """Flatten every rule to match **public** tool names.
+
+    Rules written under ``upstreams.<name>.policy.args`` talk about the
+    upstream's own tool names, so they gain that upstream's prefix here: a plain
+    upstream publishes ``<name>_<tool>``, and a fleet member publishes
+    ``<alias>_<tool>``. Rules in the top-level ``arg_rules`` section already name
+    the public tool. One namespace, no ambiguity about what a pattern matches.
+
+    A member hidden behind an alias publishes nothing of its own, so its plain
+    rules are not carried a second time.
+    """
+    unreachable = hidden if hidden is not None else {
+        name for alias in aliases.values() for name in alias.members if name not in alias.own_namespace
+    }
+    rules = list(config.arg_rules)
+
+    for name, spec in plain.items():
+        if spec.enabled and name not in unreachable:
+            rules.extend(_prefixed(spec.policy.args, name))
+
+    for alias in aliases.values():
+        rules.extend(_prefixed(alias.policy.args, alias.prefix))
+        for member_name in alias.members:
+            member = plain.get(member_name)
+            if member is not None:
+                rules.extend(_prefixed(member.policy.args, alias.prefix))
+
+    return rules
+
+
+def _prefixed(rules: list[ArgRule], namespace: str) -> list[ArgRule]:
+    return [replace(rule, tool=f"{namespace}_{rule.tool}") for rule in rules]

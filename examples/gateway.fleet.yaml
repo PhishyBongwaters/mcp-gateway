@@ -1,0 +1,110 @@
+# Three watcher-mcp instances on three machines, one endpoint, one row per tool.
+#
+# Copy this next to `gateway.yaml`, set the three keys, and the model sees
+# `watchers_run` with target: god | 1070d | debian instead of three near-identical
+# servers whose tools differ only by a hostname prefix.
+#
+# Each watcher binds to localhost on its own box, so what the gateway dials is the
+# Tailnet address (or a LAN address), with the watcher's own bearer token.
+
+name: mcp-gateway-fleet
+listen:
+  host: 127.0.0.1
+  port: 8000
+
+upstreams:
+  # --- the fleet: real servers, reached over the tailnet ----------------------
+  watcher_god:
+    transport: http
+    url: https://god.tailnet.ts.net:8443/mcp
+    headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
+    ttl: 30
+    policy:
+      default: deny
+      allow: ["run", "read_file", "file_*", "process_find", "system_snapshot", "service_status", "job_*", "ping"]
+
+  watcher_1070d:
+    transport: http
+    url: https://1070-d.tailnet.ts.net:8443/mcp
+    headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
+    ttl: 30
+    policy:
+      default: deny
+      allow: ["run", "read_file", "file_*", "process_find", "system_snapshot", "service_status", "job_*", "ping"]
+
+  watcher_debian:
+    transport: http
+    url: https://debian.tailnet.ts.net:8443/mcp
+    headers: {Authorization: "Bearer ${WATCHER_DEBIAN_KEY}"}
+    ttl: 30
+    policy:
+      default: deny
+      # no run, no write_file, no shell_*: this box is only ever read from
+      allow: ["read_file", "file_*", "process_find", "system_snapshot", "ping"]
+
+  # --- the surface clients actually see --------------------------------------
+  watchers:
+    transport: alias
+    alias_of:
+      watcher_god: god
+      watcher_1070d: 1070d
+      watcher_debian: debian
+    # Per-target globs, matched against each watcher's own tool names. Written to
+    # restrict one machine, so a target with no entry keeps everything its own
+    # policy allowed.
+    expose:
+      debian: ["read_file", "file_*", "system_snapshot", "ping"]
+    # Omitting target is an error; every call has to say which machine.
+    default_target: null
+    # Power users can still dial one box directly, bypassing the routing argument.
+    own_namespace: [watcher_god]
+    # Budget for one member's tools/list, connecting included. A box whose tailnet
+    # address answers TCP but whose watcher is gone would otherwise hold the whole
+    # tool table open, since every call resolves through this merged view.
+    timeout: 5
+    # How long the merged fleet view is trusted. 0 re-reads all three per call,
+    # which is what you want while the watchers are being rolled out.
+    ttl: 30
+
+  # An easy-mcp workspace can sit on the same endpoint, unrelated to the fleet.
+  # easy-mcp is private: clone it first, or the stdio command dies at startup.
+  # easy:
+  #   transport: stdio
+  #   command: ${GO_BIN:-go}
+  #   args: ["run", "./cmd/easy-mcp", "-config", "C:/Users/macdo/Documents/GitHub/easy-mcp/config.example.json"]
+  #   policy:
+  #     default: deny
+  #     allow: ["gh_*", "code_*"]
+
+# Top-level rules name published tools, because the gateway is what checks them.
+# This is the layer that decides what `watchers_run` may execute.
+arg_rules:
+  - tool: watchers_run
+    arg: command
+    contains: ["rm -rf /", "mkfs", "diskpart", "> /dev/sd"]
+    reason: destructive to the point of no return
+
+  - tool: watchers_run
+    arg: command
+    contains: ["tailscale up", "net user", "iptables -F"]
+    reason: reconfiguring the box is not a chat-turn decision
+
+  # Read paths are allow-listed: one rule with deny: false makes it a requirement.
+  - tool: watchers_read_file
+    arg: path
+    match: "/var/log/*"
+    deny: false
+  - tool: watchers_read_file
+    arg: path
+    match: "C:/Users/macdo/Documents/*"
+    deny: false
+
+  # Nothing that looks like someone else's credential material.
+  - tool: watchers_read_file
+    arg: path
+    match: "*/.ssh/*"
+    reason: keys are not log files
+  - tool: watchers_read_file
+    arg: path
+    match: "*/.aws/*"
+    reason: same

@@ -13,8 +13,9 @@
 >  the suite has never been executed.
 > - `.env` was tracked in git with no `.gitignore` (values were empty; fixed).
 > - `docker-compose.yml` builds `github-mcp` from
->  `github.com/PhishyBongwaters/easy-mcp.git#main`, which now 404s. Unpinned
->  moving targets are not buildable targets.
+>  `github.com/PhishyBongwaters/easy-mcp.git#main`. That repo is **private**, so a
+>  plain build fails unless the builder has access, and `#main` is an unpinned
+>  moving target either way — not a reproducible build.
 >
 > The current implementation lives one directory up: `../README.md`.
 > Worth salvaging from here: `gateway/gateway/auth.py` (JWKS validation),

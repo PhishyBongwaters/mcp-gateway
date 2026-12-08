@@ -1,30 +1,30 @@
 from __future__ import annotations
 
 import pytest
-from conftest import names, payload
 from fastmcp import FastMCP
 from fastmcp.server.providers.proxy import ProxyClient
 
-from gateway.config import PolicySpec
-from gateway.policy import PolicyTransform
+from conftest import names, payload
+from gateway.config import PolicySpec, UpstreamSpec
+from gateway.policy import ToolPolicy
 from gateway.upstreams import register_upstream
 
 
 def test_deny_wins_over_default_allow():
-    policy = PolicyTransform("calc", PolicySpec(default="allow", deny=["secret_*"]))
+    policy = ToolPolicy(default="allow", deny=("secret_*",))
     assert policy.exposes("add")
     assert not policy.exposes("secret_internal")
 
 
 def test_default_deny_requires_an_allow_match():
-    policy = PolicyTransform("calc", PolicySpec(default="deny", allow=["add", "mult*"]))
+    policy = ToolPolicy(default="deny", allow=("add", "mult*"))
     assert policy.exposes("add")
     assert policy.exposes("multiply")
     assert not policy.exposes("divide")
 
 
 def test_deny_beats_a_matching_allow():
-    policy = PolicyTransform("gh", PolicySpec(default="deny", allow=["*"], deny=["delete_*"]))
+    policy = ToolPolicy(default="deny", allow=("*",), deny=("delete_*",))
     assert policy.exposes("read_file")
     assert not policy.exposes("delete_repo")
 
@@ -32,12 +32,17 @@ def test_deny_beats_a_matching_allow():
 def gateway_in_front_of(inner: FastMCP, upstream: str, **policy_kwargs) -> FastMCP:
     """One gateway, one in-process upstream, policy applied by the real code path."""
     gateway = FastMCP("gw")
+    spec = UpstreamSpec(
+        name=upstream,
+        transport="http",
+        url="http://127.0.0.1:1/mcp",
+        policy=PolicySpec(**policy_kwargs),
+        ttl=None,
+    )
     register_upstream(
         gateway,
-        upstream,
-        lambda: ProxyClient(inner, forward_incoming_headers=False),
-        PolicyTransform(upstream, PolicySpec(**policy_kwargs)),
-        cache_ttl=None,
+        spec,
+        factory=lambda _spec: ProxyClient(inner, forward_incoming_headers=False),
     )
     return gateway
 
@@ -80,17 +85,13 @@ async def test_a_down_upstream_does_not_take_the_gateway_down():
     gateway = FastMCP("gw")
     register_upstream(
         gateway,
-        "dead",
-        lambda: ProxyClient("http://127.0.0.1:1/mcp", forward_incoming_headers=False),
-        PolicyTransform("dead", PolicySpec()),
-        cache_ttl=None,
+        UpstreamSpec(name="dead", transport="http", url="http://127.0.0.1:1/mcp", ttl=None),
+        factory=lambda _spec: ProxyClient("http://127.0.0.1:1/mcp", forward_incoming_headers=False),
     )
     register_upstream(
         gateway,
-        "calc",
-        lambda: ProxyClient(calc_upstream(), forward_incoming_headers=False),
-        PolicyTransform("calc", PolicySpec()),
-        cache_ttl=None,
+        UpstreamSpec(name="calc", transport="http", url="http://unused", ttl=None),
+        factory=lambda _spec: ProxyClient(calc_upstream(), forward_incoming_headers=False),
     )
 
     assert names(await gateway.list_tools()) == {"calc_add", "calc_secret_internal"}
@@ -105,12 +106,16 @@ async def test_namespacing_is_what_routes_the_call():
         return "left"
 
     @right.tool
-    def ping() -> str:
+    def ping() -> str:  # noqa: F811 - same tool name, different app: that is the point
         return "right"
 
     gateway = FastMCP("gw")
-    register_upstream(gateway, "l", lambda: ProxyClient(left, forward_incoming_headers=False), PolicyTransform("l", PolicySpec()), None)
-    register_upstream(gateway, "r", lambda: ProxyClient(right, forward_incoming_headers=False), PolicyTransform("r", PolicySpec()), None)
+    for name, app in (("l", left), ("r", right)):
+        register_upstream(
+            gateway,
+            UpstreamSpec(name=name, transport="http", url="http://unused", ttl=None),
+            factory=lambda spec, app=app: ProxyClient(app, forward_incoming_headers=False),
+        )
 
     assert names(await gateway.list_tools()) == {"l_ping", "r_ping"}
     assert payload(await gateway.call_tool("l_ping", {})) == "left"
