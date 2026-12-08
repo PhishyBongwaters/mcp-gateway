@@ -276,7 +276,7 @@ listen: {host: 127.0.0.1, port: 9000}    # in gateway.yaml
 
 ```bash
 tailscale serve --https=9443 http://127.0.0.1:9000
-# clients: https://1070-d.tail8977ff.ts.net:9443/mcp
+# clients: https://<machine>.<your-tailnet>.ts.net:9443/mcp   (from `tailscale status`)
 ```
 
 Check what the box already answers before picking either number: `tailscale serve

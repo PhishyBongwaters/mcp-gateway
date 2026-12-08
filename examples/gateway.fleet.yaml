@@ -6,7 +6,9 @@
 #
 # Every watcher listens on :8000 on its own box (WATCHER_MCP_BIND / PORT), and all
 # three answer over their tailnet name, so one transport reaches the whole fleet:
-# `tailscale serve` gives each box https://<host>.tail8977ff.ts.net -> localhost:8000.
+# Replace `tailnet.example` with your tailnet name: `tailscale status` prints each
+# box as <machine>.<your-tailnet>.ts.net, and that is the address which reaches it.
+# `tailscale serve` on each box already maps that name's :443 to localhost:8000.
 # A 401 with no key is the healthy answer; the API key is the gate on every one of
 # them (`Authorization: Bearer <key>` or `X-API-Key`).
 #
@@ -52,7 +54,7 @@ upstreams:
   # --- the fleet: real servers, reached over the tailnet ----------------------
   watcher_god:
     transport: http
-    url: https://god.tail8977ff.ts.net/mcp
+    url: https://god.tailnet.example/mcp
     headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
     ttl: 30
     policy:
@@ -78,7 +80,7 @@ upstreams:
 
   watcher_1070d:
     transport: http
-    url: https://1070-d.tail8977ff.ts.net/mcp
+    url: https://1070-d.tailnet.example/mcp
     # Also answers on the LAN (http://192.168.2.20:8000/mcp) and on the tailnet
     # address (http://100.119.58.122:8000/mcp). Plain HTTP is fine inside the
     # tailnet, and loopback is cheaper when the gateway runs on this box; HTTPS
@@ -92,7 +94,7 @@ upstreams:
 
   watcher_debian:
     transport: http
-    url: https://debian.tail8977ff.ts.net/mcp
+    url: https://debian.tailnet.example/mcp
     # HTTPS only: this box has the 443 serve mapping and no tailnet :8000 one, so
     # 100.74.78.5:8000 refuses. Tailscale serves that cert from its own root; if
     # the tailnet CA is not in this machine's trust store, point verify at it

@@ -18,13 +18,13 @@ listen:
 upstreams:
   watcher_god:
     transport: http
-    url: https://god.tail8977ff.ts.net/mcp
+    url: https://god.tailnet.example/mcp
     headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
     policy: {default: deny, allow: ["read_*", "file_*", "system_snapshot", "ping"]}
 
   watcher_1070d:
     transport: http
-    url: https://1070-d.tail8977ff.ts.net/mcp
+    url: https://1070-d.tailnet.example/mcp
     headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
     policy: {default: deny, allow: ["*"]}
 

@@ -163,7 +163,7 @@ def test_an_untrusted_certificate_says_how_to_trust_it(monkeypatch):
 
     monkeypatch.setattr(socket, "create_connection", reachable)
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    why = explain_failure(http_upstream("https://god.tail8977ff.ts.net/mcp"), timeout=0.5)
+    why = explain_failure(http_upstream("https://god.tailnet.example/mcp"), timeout=0.5)
     assert "certificate" in why
     assert "verify" in why
 
