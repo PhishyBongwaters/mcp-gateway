@@ -34,6 +34,7 @@ from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolResult
 
 from .config import AliasSpec, UpstreamSpec
+from .policy import ToolPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,14 @@ class AliasProvider(Provider):
         self._cached = None
 
     async def _advertised(self, spec: UpstreamSpec) -> list[mcp_types.Tool]:
-        """What one member advertises, over a client built just for this read.
+        """What one member offers the fleet: what it advertises, minus its own policy.
+
+        The member's ``policy`` has to be applied here as well as on its namespaced
+        provider. It is the ceiling on that machine, so a box denied ``run`` stays
+        denied when the call arrives through the alias: the tool drops out of that
+        target's enum, and if no member offers it the tool is not published at all.
+        ``expose`` then narrows what clients may see per target, which is a different
+        question - what the fleet surface advertises, not what a box is allowed to do.
 
         The factory is called per operation on purpose: a FastMCP client owns a
         session, and reusing one across concurrent calls serializes or breaks
@@ -185,7 +193,9 @@ class AliasProvider(Provider):
         bounded by ``list_timeout``.
         """
         async with asyncio.timeout(self.list_timeout), self.client_factory(spec) as client:
-            return await client.list_tools()
+            tools = await client.list_tools()
+        policy = ToolPolicy.from_spec(spec.policy)
+        return [tool for tool in tools if policy.exposes(tool.name)]
 
     def _exposes(self, label: str, tool_name: str) -> bool:
         """Per-target visibility, matched against the member's own tool names."""

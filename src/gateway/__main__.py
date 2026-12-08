@@ -83,7 +83,7 @@ async def _print_tools(config: GatewayConfig) -> int:
             continue
         advertised[name] = names
 
-        policy = ToolPolicy(default=spec.policy.default, allow=tuple(spec.policy.allow), deny=tuple(spec.policy.deny))
+        policy = ToolPolicy.from_spec(spec.policy)
         kept = [tool for tool in names if policy.exposes(tool)]
         published = [tool for tool in kept if f"{name}_{tool}" in exposed]
         counts = f"{len(names)} advertised, {len(kept)} past policy"
@@ -105,10 +105,16 @@ async def _print_tools(config: GatewayConfig) -> int:
             if names is None:
                 print(f"    {label}: not counted (member unavailable or disabled)")
                 continue
-            visible = [tool for tool in names if any(fnmatch(tool, glob) for glob in alias.globs_for_label(label))]
-            print(f"    {label}: {len(names)} advertised, {len(visible)} reachable on this target")
-            if hidden := [tool for tool in names if tool not in visible]:
-                print(f"      hidden by expose: {', '.join(hidden)}")
+            # both levers apply on this path: the member's own policy is the ceiling
+            # on that box, the alias's expose is what the surface advertises per target
+            policy = ToolPolicy.from_spec(config.upstreams[member_name].policy)
+            kept = [tool for tool in names if policy.exposes(tool)]
+            visible = [tool for tool in kept if any(fnmatch(tool, glob) for glob in alias.globs_for_label(label))]
+            print(f"    {label}: {len(names)} advertised, {len(kept)} past policy, {len(visible)} reachable on target")
+            if by_policy := [tool for tool in names if tool not in kept]:
+                print(f"      hidden by policy: {', '.join(by_policy)}")
+            if by_expose := [tool for tool in kept if tool not in visible]:
+                print(f"      hidden by expose: {', '.join(by_expose)}")
 
     return failures
 

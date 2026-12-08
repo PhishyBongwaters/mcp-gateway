@@ -75,9 +75,13 @@ def watcher(
     return app
 
 
-def fleet_document(members: list[str], **alias_kwargs) -> dict:
+def fleet_document(members: list[str], policies: dict | None = None, **alias_kwargs) -> dict:
     """A gateway whose only upstream is an aliased fleet."""
-    upstreams = {name: {"transport": "http", "url": f"http://{name}/mcp", "ttl": 0} for name in members}
+    policies = policies or {}
+    upstreams = {
+        name: {"transport": "http", "url": f"http://{name}/mcp", "ttl": 0, **policies.get(name, {})}
+        for name in members
+    }
     upstreams["fleet"] = {
         "transport": "alias",
         "alias_of": {name: name for name in members},
@@ -299,10 +303,53 @@ async def test_the_tools_command_reports_both_layers_of_hiding(capsys, monkeypat
     out = capsys.readouterr().out
 
     assert "fleet_run" in out, "the fleet surface is what the client sees"
-    assert "alpha: 5 advertised, 5 reachable on this target" in out
-    assert "beta: 5 advertised, 1 reachable on this target" in out
+    assert "alpha: 5 advertised, 5 past policy, 5 reachable on target" in out
+    assert "beta: 5 advertised, 5 past policy, 1 reachable on target" in out
     assert "hidden by expose: read_text, run, shell_start, torrent_status" in out
     assert "5 on its own namespace" in out, "an own_namespace member also publishes alpha_*"
+
+
+async def test_a_member_denied_a_tool_is_not_a_target_for_it():
+    """A member's ``policy`` caps the fleet, not only its own namespace.
+
+    ``expose`` decides what a client may see; ``policy`` decides what a box may
+    do. A read-only member has to stay read-only when the call arrives as
+    ``fleet_run``, which means it cannot be offered as a target for it at all.
+    """
+    apps = {host: watcher(host) for host in ("alpha", "beta")}
+    gateway = build_gateway(
+        GatewayConfig.from_document(
+            fleet_document(["alpha", "beta"], policies={"beta": {"policy": {"default": "deny", "allow": ["ping"]}}})
+        ),
+        in_process(apps),
+    )
+
+    async with Client(gateway) as client:
+        run = next(tool for tool in await client.list_tools() if tool.name == "fleet_run")
+        assert run.input_schema["properties"]["target"]["enum"] == ["alpha"]
+        assert "Runs on: alpha." in run.description
+
+        called = await client.call_tool("fleet_run", {"command": "id", "target": "alpha"})
+        assert payload(called)["host"] == "alpha"
+        with pytest.raises(Exception, match="cannot run on beta"):
+            await client.call_tool("fleet_run", {"command": "id", "target": "beta"})
+        assert payload(await client.call_tool("fleet_ping", {"target": "beta"}))["host"] == "beta"
+
+
+async def test_a_member_denied_everything_contributes_no_fleet_targets():
+    """Policy-off means off: the box drops out of every fleet tool's enum."""
+    apps = {host: watcher(host) for host in ("alpha", "beta")}
+    gateway = build_gateway(
+        GatewayConfig.from_document(
+            fleet_document(["alpha", "beta"], policies={"beta": {"policy": {"default": "deny", "allow": []}}})
+        ),
+        in_process(apps),
+    )
+
+    async with Client(gateway) as client:
+        for tool in await client.list_tools():
+            enum = tool.input_schema.get("properties", {}).get(TARGET, {}).get("enum", [])
+            assert "beta" not in enum, f"{tool.name} still offers the denied member"
 
 
 def test_alias_config_is_checked_before_anything_connects():
