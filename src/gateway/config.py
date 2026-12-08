@@ -332,8 +332,9 @@ class UpstreamSpec:
 class AliasSpec:
     """Several upstreams, one tool surface, one routing argument.
 
-    Three instances of the same server advertising the same 25 tools is not
-    three tool surfaces: it is 75 tools whose names differ only by hostname,
+    Three instances of the same server advertising the same tool list is not
+    three tool surfaces: it is the same tools three times over, the names
+    differing only by hostname,
     and the model has to read them all to decide where a call goes. An alias
     publishes each tool once with an extra required argument (``target``) whose
     enum is the fleet, and the gateway removes that argument before forwarding.
