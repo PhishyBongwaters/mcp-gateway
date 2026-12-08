@@ -22,9 +22,17 @@
 #     url: http://127.0.0.1:8000/mcp
 #     headers: {Authorization: "Bearer ${WATCHER_MCP_API_KEY}"}
 #
-# The other two still need their own keys, because nothing on this box knows them.
-# Check the whole thing before serving: `mcp-gateway -c <this file> tools` says
-# which target answered, which one 401'd, and which one is asleep.
+# Where each watcher's .env already lives on this fleet:
+#
+#   god      D:\Projects\watcher-mcp\.env
+#   1070-d   /home/phishy/watcher-mcp/.env
+#   debian   /home/phishy/watcher-mcp/.env
+#
+# so a gateway on 1070-d gets its local member's key for free with
+# `--env /home/phishy/watcher-mcp/.env`. The other two still need their own keys,
+# because nothing on that box knows them. Check the whole thing before serving:
+# `mcp-gateway -c <this file> tools` says which target answered, which one 401'd,
+# and which one is asleep.
 
 name: mcp-gateway-fleet
 listen:
