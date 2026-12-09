@@ -9,7 +9,11 @@ set, so one key file can serve both the gateway and an upstream on the same box.
 The schema is deliberately small::
 
     name: mcp-gateway
-    listen: {host: 127.0.0.1, port: 8000}
+    listen:
+      host: 127.0.0.1
+      port: 8000
+      host_origin_protection: auto    # auto | on | off
+      allowed_hosts: [mcp.tailnet.example]   # plus ${VAR}, for Host headers
 
     upstreams:
       calc:                     # reachable as calc_<tool>
@@ -30,7 +34,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +44,11 @@ import yaml
 
 DEFAULT_PORT = 8000
 
-_ENV = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::-?(?P<default>.*?))?\}")
+#: Exactly two forms are references: ``${NAME}`` and ``${NAME:-fallback}``.
+#: Anything else that opens with ``${`` is left unmatched on purpose, so
+#: :func:`expand_env` can report it instead of inventing a value for it.
+_ENV = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<default>[^}]*))?\}")
+_ENV_OPEN = re.compile(r"\$\{")
 _LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 #: Sentinel ``arg`` path meaning "the tool's whole arguments object".
@@ -50,6 +58,25 @@ ALL_ARGS = "$"
 #: at all: it is a tool surface shared by several already-defined upstreams.
 TRANSPORTS = ("stdio", "http", "alias")
 
+#: How strictly the HTTP endpoint checks the ``Host`` and ``Origin`` headers it
+#: is handed. ``auto`` is the documented shape: a gateway listening on
+#: ``127.0.0.1`` behind a TLS terminator is exactly what a browser, and so a
+#: DNS-rebinding attack, can be pointed at, and the check is what stops it.
+#: ``off`` is the escape hatch for a front end that rewrites ``Host``.
+HOST_GUARD_MODES = ("auto", "on", "off")
+
+_HOST_GUARD: dict[str, bool | str] = {
+    "auto": "auto",
+    "on": True,
+    "true": True,
+    "off": False,
+    "false": False,
+}
+
+#: YAML spells ``on`` and ``off`` as booleans, so the boolean spellings are
+#: folded back into the mode names the documentation uses.
+_GUARD_SPELLING = {"true": "on", "false": "off"}
+
 
 class ConfigError(ValueError):
     """The configuration file is malformed or refers to an undefined upstream."""
@@ -58,27 +85,76 @@ class ConfigError(ValueError):
 def expand_env(value: str, where: str = "") -> str:
     """Expand ``${VAR}`` and ``${VAR:-default}`` against the environment.
 
+    **The environment wins, with or without a default.** A default is what the
+    value is when nothing is set; it is not a way to ignore a variable somebody
+    set on purpose. A key file beside the config is usually shared with the
+    upstream it belongs to, and a stale fallback in the YAML silently outranking
+    a rotated token is the worse failure of the two.
+
     An unset variable with no default is an error that names the variable.
     Expanding it to the empty string instead turns a forgotten key into a 401
     from an upstream, which reads like an authentication problem rather than the
     one line the environment is missing. Write ``${VAR:-}`` when empty is the
-    value you want.
+    value you want; a variable that is set to empty counts as unset, which is
+    what makes ``TOKEN=`` in a key file fail here instead of in flight.
+
+    A ``${`` that is not a whole, well-formed reference is an error too, since
+    the alternative is sending ``${TOKEN-}`` to an upstream as a literal bearer
+    token. Only the config text is checked: a value that came from the
+    environment is never re-expanded, so a token containing ``${`` stays a token.
     """
+    prefix = f"{where}: " if where else ""
+    matched: list[tuple[int, int]] = []
 
     def replace(match: re.Match[str]) -> str:
+        matched.append(match.span())
+        name = match.group("name")
+        value = os.environ.get(name)
+        if value:
+            return value
         default = match.group("default")
         if default is not None:
             return default
-        name = match.group("name")
-        if name in os.environ:
-            return os.environ[name]
-        prefix = f"{where}: " if where else ""
+        if value is not None:
+            raise ConfigError(
+                f"{prefix}${{{name}}} is set to an empty value. Write ${{{name}:-}} if "
+                "empty is what you mean; otherwise the line that sets it is the bug."
+            )
         raise ConfigError(
             f"{prefix}${{{name}}} is not set. Set it, or give it a default as "
             f"${{{name}:-value}} (${{{name}:-}} for empty)."
         )
 
-    return _ENV.sub(replace, value)
+    expanded = _ENV.sub(replace, value)
+    if typo := _dangling_reference(value, matched):
+        raise ConfigError(
+            f"{prefix}{typo!r} is not a reference this gateway can expand. Write "
+            "${NAME} or ${NAME:-fallback}; a value that still contains ${...} "
+            "would reach an upstream as those exact characters."
+        )
+    return expanded
+
+
+def _dangling_reference(text: str, matched: Sequence[tuple[int, int]]) -> str | None:
+    """The first ``${`` in the *original* text no reference covered, if any.
+
+    Scanning the input rather than the result is the point: it catches the
+    near-miss forms (``${TOKEN-}``, ``${1BAD}``, an unterminated ``${TOKEN``)
+    without ever re-reading a substituted value. ``re.sub`` reports matches in
+    ascending order and they never overlap, so one forward walk is enough.
+    """
+    position = 0
+    for start, end in matched:
+        if found := _ENV_OPEN.search(text, position, start):
+            return _snippet(text, found.start())
+        position = end
+    if found := _ENV_OPEN.search(text, position):
+        return _snippet(text, found.start())
+    return None
+
+
+def _snippet(text: str, start: int, width: int = 24) -> str:
+    return text[start : start + width] + ("…" if start + width < len(text) else "")
 
 
 #: Read for unset variables when a config is loaded, unless told otherwise.
@@ -185,6 +261,21 @@ def _as_env_list(value: Any, what: str) -> list[str]:
     return [_expand(item, what) for item in _as_str_list(value, what)]
 
 
+def _as_guard(value: Any, what: str) -> str:
+    """The Host/Origin protection mode, as a key of :data:`HOST_GUARD_MODES`.
+
+    ``true`` and ``false`` are accepted because YAML turns an unquoted ``true``
+    into a boolean, and a config error about a boolean in a place that wants
+    ``on`` or ``off`` would be a needless insult.
+    """
+    if value is None or value == "":
+        return "auto"
+    mode = str(value).strip().lower()
+    if mode not in _HOST_GUARD:
+        raise ConfigError(f"{what} must be one of {', '.join(HOST_GUARD_MODES)}, got {str(value)!r}")
+    return _GUARD_SPELLING.get(mode, mode)
+
+
 def _as_float(value: Any, what: str, *, allow_zero: bool = False) -> float | None:
     if value is None or value == "":
         return None
@@ -217,9 +308,10 @@ class ArgRule:
     ``str()``, objects and lists via sorted, compact JSON, which is what makes
     one-line rules against an entire call possible.
 
-    ``tool`` is matched against the **public** tool name, i.e. with the
-    gateway's prefix applied (``calc_add``, ``watchers_run``), because rules
-    live next to the endpoint a client talks to, not next to a backend.
+    ``tool`` is matched case-sensitively against the **public** tool or prompt
+    name, i.e. with the gateway's prefix applied (``calc_add``,
+    ``watchers_run``, ``wide_triage``), because rules live next to the endpoint a
+    client talks to, not next to a backend.
     """
 
     tool: str = "*"
@@ -231,7 +323,8 @@ class ArgRule:
     reason: str = ""
 
     def describes(self, tool_name: str) -> bool:
-        return fnmatch.fnmatch(tool_name, self.tool)
+        """Whether this rule speaks for ``tool_name``, as a case-sensitive glob."""
+        return fnmatch.fnmatchcase(tool_name, self.tool)
 
     def explains(self) -> str:
         return self.reason or f"{self.tool}({self.arg}) is {'denied' if self.deny else 'required'}"
@@ -274,11 +367,17 @@ def _expand(value: Any, where: str = "") -> str:
 
 @dataclass(frozen=True)
 class PolicySpec:
-    """Which tools an upstream exposes.
+    """Which of an upstream's components the gateway exposes.
 
-    ``default: deny`` is an allowlist, ``default: allow`` is a denylist.
-    ``args`` holds :class:`ArgRule` entries matched against the upstream's bare
-    tool names at call time.
+    One allow/deny set covers all four MCP surfaces an upstream can publish --
+    tools, prompts, resources and resource templates -- because they are the
+    same decision made about the same machine. A bare name matches a tool or
+    prompt; a URI pattern like ``secrets://*`` matches resources and templates.
+
+    ``default: deny`` is an allowlist, ``default: allow`` is a denylist, and
+    patterns are case-sensitive. ``args`` holds :class:`ArgRule` entries, written
+    against the upstream's own tool names; :func:`~gateway.upstreams.collect_arg_rules`
+    adds the public prefix those rules are matched under at call time.
     """
 
     default: str = "allow"
@@ -520,6 +619,10 @@ class AliasSpec:
 # --------------------------------------------------------------------------- #
 
 
+#: Everything ``listen:`` accepts. A typo here would silently drop the setting.
+_LISTEN_KEYS = {"host", "port", "host_origin_protection", "allowed_hosts", "allowed_origins"}
+
+
 @dataclass(frozen=True)
 class GatewayConfig:
     name: str = "mcp-gateway"
@@ -527,9 +630,28 @@ class GatewayConfig:
     arg_rules: list[ArgRule] = field(default_factory=list)
     listen_host: str = "127.0.0.1"
     listen_port: int = DEFAULT_PORT
+    host_origin_protection: str = "auto"
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
 
     def enabled_upstreams(self) -> list[UpstreamSpec | AliasSpec]:
         return [spec for spec in self.upstreams.values() if spec.enabled]
+
+    def http_guard_kwargs(self) -> dict[str, Any]:
+        """The HTTP transport's keyword arguments for this ``listen`` block.
+
+        Kept separate from :meth:`run` so the interesting part -- what the
+        gateway will accept in a ``Host`` header -- is testable without a socket.
+        The bound host and loopback names are always allowed by the transport
+        itself; these are the extra names a front end presents, and patterns are
+        glob-matched (``*.tailnet.example``).
+        """
+        kwargs: dict[str, Any] = {"host_origin_protection": _HOST_GUARD[self.host_origin_protection]}
+        if self.allowed_hosts:
+            kwargs["allowed_hosts"] = list(self.allowed_hosts)
+        if self.allowed_origins:
+            kwargs["allowed_origins"] = list(self.allowed_origins)
+        return kwargs
 
     @classmethod
     def from_document(cls, document: Any) -> GatewayConfig:
@@ -540,7 +662,7 @@ class GatewayConfig:
             raise ConfigError(f"gateway config: unknown key(s) {', '.join(unknown)}")
 
         listen = _as_mapping(data.get("listen"), "listen")
-        unknown_listen = sorted(set(listen) - {"host", "port"})
+        unknown_listen = sorted(set(listen) - _LISTEN_KEYS)
         if unknown_listen:
             raise ConfigError(f"listen: unknown key(s) {', '.join(unknown_listen)}")
 
@@ -569,12 +691,27 @@ class GatewayConfig:
             ],
             listen_host=_expand(listen.get("host", "127.0.0.1"), "listen.host") or "127.0.0.1",
             listen_port=port,
+            host_origin_protection=_as_guard(listen.get("host_origin_protection"), "listen.host_origin_protection"),
+            allowed_hosts=tuple(_as_env_list(listen.get("allowed_hosts"), "listen.allowed_hosts")),
+            allowed_origins=tuple(_as_env_list(listen.get("allowed_origins"), "listen.allowed_origins")),
         )
         config._validate()
         return config
 
     def _validate(self) -> None:
         """Catch collisions and dangling references before anything connects."""
+        if self.host_origin_protection not in _HOST_GUARD:
+            raise ConfigError(
+                f"listen.host_origin_protection must be one of {', '.join(HOST_GUARD_MODES)}, "
+                f"got {self.host_origin_protection!r}"
+            )
+        for entry in self.allowed_hosts:
+            if not entry.strip() or any(bad in entry for bad in ("/", " ")):
+                raise ConfigError(
+                    f"listen.allowed_hosts entry {entry!r} is not a hostname. Give the name a "
+                    "front end sends, with no scheme or port; * is a wildcard."
+                )
+
         for spec in self.upstreams.values():
             if not isinstance(spec, AliasSpec):
                 continue
@@ -586,6 +723,13 @@ class GatewayConfig:
             ]
             if nested:
                 raise ConfigError(f"upstream {spec.name!r}: member(s) {', '.join(nested)} are aliases themselves; aliases cannot nest")
+            if spec.members and spec.enabled and all(
+                not self.upstreams[member].enabled for member in spec.members
+            ):
+                raise ConfigError(
+                    f"upstream {spec.name!r}: every member is disabled, so the fleet can run nowhere. "
+                    "Re-enable a member or disable the alias too."
+                )
 
         namespaces: dict[str, str] = {}
         for name in self.upstreams:

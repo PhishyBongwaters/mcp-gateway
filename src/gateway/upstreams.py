@@ -81,6 +81,12 @@ def register_upstream(
 
     ``factory`` is the seam for tests and for per-user credentials: it decides
     how an :class:`UpstreamSpec` becomes a client.
+
+    ``ttl`` is passed straight to FastMCP's proxy cache, which is what makes the
+    gateway's two cache defaults worth knowing: an unset ``ttl`` on a plain
+    upstream means the proxy default of 300s, while a fleet's unset ``ttl`` means
+    :const:`~gateway.aliasing.DEFAULT_TTL`, 30s, because a fleet's member list is
+    the thing that changes. ``ttl: 0`` means never cache on both paths.
     """
     provider_kwargs = {} if spec.ttl is None else {"cache_ttl": spec.ttl}
     build = factory or client_factory
@@ -98,13 +104,25 @@ def register_alias(
     plain: dict[str, UpstreamSpec],
     factory: Factory | None = None,
 ) -> AliasProvider:
-    """Register one aliased fleet as a single provider."""
+    """Register one aliased fleet as a single provider.
+
+    A member that is disabled is left out of the fleet rather than routed to:
+    ``enabled: false`` is how an operator takes one machine out of rotation, and a
+    fleet that still offered it as a ``target`` would quietly undo that. Leaving
+    every member out is a configuration error, because the tool it would publish
+    could run nowhere.
+    """
     members: dict[str, UpstreamSpec] = {}
     for name in spec.members:
         member = plain.get(name)
         if member is None:
             raise ConfigError(f"upstream {spec.name!r}: member {name!r} is not a defined upstream")
+        if not member.enabled:
+            logger.info("upstream %r is disabled, leaving it out of alias %r", name, spec.name)
+            continue
         members[name] = member
+    if not members:
+        raise ConfigError(f"upstream {spec.name!r}: every member is disabled, so the fleet can run nowhere")
 
     provider = AliasProvider(spec, members, factory or client_factory)
     server.add_provider(provider)
@@ -163,7 +181,9 @@ def collect_arg_rules(
     the public tool. One namespace, no ambiguity about what a pattern matches.
 
     A member hidden behind an alias publishes nothing of its own, so its plain
-    rules are not carried a second time.
+    rules are not carried a second time, and neither are a disabled member's:
+    ``enabled: false`` removes it from the fleet's ``target`` enum, so there is no
+    call its rules could describe.
     """
     unreachable = hidden if hidden is not None else {
         name for alias in aliases.values() for name in alias.members if name not in alias.own_namespace
@@ -178,7 +198,9 @@ def collect_arg_rules(
         rules.extend(_prefixed(alias.policy.args, alias.prefix))
         for member_name in alias.members:
             member = plain.get(member_name)
-            if member is not None:
+            # A disabled member is not in the fleet's target enum either, so a
+            # rule for it would speak about a machine no call can name.
+            if member is not None and member.enabled:
                 rules.extend(_prefixed(member.policy.args, alias.prefix))
 
     return rules

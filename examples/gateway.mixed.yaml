@@ -20,6 +20,9 @@ upstreams:
     transport: http
     url: https://god.tailnet.example/mcp
     headers: {Authorization: "Bearer ${WATCHER_GOD_KEY}"}
+    # A policy covers tools, prompts, resources and templates, matched on the
+    # upstream's own names: this list exposes watcher-mcp's read tools and hides
+    # everything else it offers, files included.
     policy: {default: deny, allow: ["read_*", "file_*", "system_snapshot", "ping"]}
 
   watcher_1070d:

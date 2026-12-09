@@ -137,6 +137,183 @@ def test_env_expansion(tmp_path, monkeypatch):
     assert cfg.upstreams["b"].url == "http://localhost:1/mcp"
 
 
+def test_the_environment_wins_over_a_default(tmp_path, monkeypatch):
+    """A default is a fallback, not a way to ignore a variable somebody set.
+
+    The key file beside the config is usually shared with the upstream it
+    belongs to. A stale ``:-`` fallback in the YAML silently outranking a
+    rotated token is the worse failure: the gateway starts and the upstream
+    answers 401.
+    """
+    monkeypatch.setenv("UP_URL", "http://fresh/mcp")
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            upstreams:
+              a: {transport: http, url: "${UP_URL:-http://stale/mcp}"}
+            """,
+        )
+    )
+    assert cfg.upstreams["a"].url == "http://fresh/mcp"
+
+
+def test_a_var_set_to_empty_is_reported_not_expanded_to_empty(tmp_path, monkeypatch):
+    """``TOKEN=`` in a key file must fail here, not as a 401 in flight."""
+    monkeypatch.setenv("UP_TOKEN", "")
+    with pytest.raises(ConfigError, match=r"\$\{UP_TOKEN\}"):
+        load_config(
+            write(
+                tmp_path,
+                """
+                upstreams:
+                  a: {transport: http, url: "http://x/mcp", headers: {Authorization: "Bearer ${UP_TOKEN}"}}
+                """,
+            )
+        )
+
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            upstreams:
+              a: {transport: http, url: "http://x/mcp", headers: {Authorization: "Bearer ${UP_TOKEN:-}"}}
+            """,
+        )
+    )
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer "
+
+
+def test_an_unexpanded_variable_reference_is_a_config_error(tmp_path):
+    """A near-miss like ``${TOKEN-}`` must not be sent as a literal token.
+
+    Passed through silently, it reaches the upstream as a bearer token made of
+    shell punctuation, and the logs read like an authentication problem.
+    """
+    for raw in ("${TOKEN-}", "${TOKEN:-", "${TOKEN", "${1NAME}"):
+        with pytest.raises(ConfigError, match=r"\$\{"):
+            load_config(
+                write(
+                    tmp_path,
+                    'upstreams:\n'
+                    '  a: {transport: http, url: "http://x/mcp", '
+                    f'headers: {{Authorization: "Bearer {raw}"}}}}\n',
+                )
+            )
+
+
+def test_a_value_from_the_environment_is_never_re_expanded(tmp_path, monkeypatch):
+    """A token containing ``${`` is data, and a key file cannot inject config."""
+    monkeypatch.setenv("UP_TOKEN", "abc${NOT_A_VAR}def")
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            upstreams:
+              a: {transport: http, url: "http://x/mcp", headers: {Authorization: "Bearer ${UP_TOKEN}"}}
+            """,
+        )
+    )
+    assert cfg.upstreams["a"].headers["Authorization"] == "Bearer abc${NOT_A_VAR}def"
+
+
+def test_the_host_guard_settings_reach_http_kwargs(tmp_path, monkeypatch):
+    """The guard is only real if its settings reach the HTTP server."""
+    monkeypatch.setenv("EXTRA_HOST", "god.tailnet.example")
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            listen:
+              host: 127.0.0.1
+              port: 8000
+              host_origin_protection: on
+              allowed_hosts: [mcp.tailnet.example, "${EXTRA_HOST}"]
+            upstreams:
+              a: {transport: http, url: "http://x/mcp"}
+            """,
+        )
+    )
+    assert cfg.host_origin_protection == "on"
+    assert cfg.allowed_hosts == ("mcp.tailnet.example", "god.tailnet.example")
+    assert cfg.http_guard_kwargs() == {
+        "host_origin_protection": True,
+        "allowed_hosts": ["mcp.tailnet.example", "god.tailnet.example"],
+    }
+
+
+def test_the_guard_defaults_to_auto(tmp_path):
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            upstreams:
+              a: {transport: http, url: "http://x/mcp"}
+            """,
+        )
+    )
+    assert cfg.host_origin_protection == "auto"
+    assert cfg.http_guard_kwargs() == {"host_origin_protection": "auto"}
+
+
+def test_guard_modes_and_hostnames_are_checked_at_load(tmp_path):
+    """A typo in the one line that protects a loopback gateway must not be quiet."""
+    for bad in ("sometimes", "always", "deny"):
+        with pytest.raises(ConfigError, match="host_origin_protection"):
+            load_config(
+                write(
+                    tmp_path,
+                    f"""
+                    listen: {{port: 8000, host_origin_protection: {bad}}}
+                    upstreams:
+                      a: {{transport: http, url: "http://x/mcp"}}
+                    """,
+                )
+            )
+
+    with pytest.raises(ConfigError, match="allowed_hosts"):
+        load_config(
+            write(
+                tmp_path,
+                """
+                listen: {port: 8000, allowed_hosts: ["https://mcp.example.com/"]}
+                upstreams:
+                  a: {transport: http, url: "http://x/mcp"}
+                """,
+            )
+        )
+
+    # YAML spells on/off as booleans, and that spelling has to mean the same thing.
+    cfg = load_config(
+        write(
+            tmp_path,
+            """
+            listen: {port: 8000, host_origin_protection: false}
+            upstreams:
+              a: {transport: http, url: "http://x/mcp"}
+            """,
+        )
+    )
+    assert cfg.host_origin_protection == "off"
+    assert cfg.http_guard_kwargs() == {"host_origin_protection": False}
+
+
+def test_a_fleet_with_no_enabled_members_is_a_config_error(tmp_path):
+    """A fleet that can run nowhere should not start."""
+    with pytest.raises(ConfigError, match="every member is disabled"):
+        load_config(
+            write(
+                tmp_path,
+                """
+                upstreams:
+                  alpha: {transport: http, url: "http://a/mcp", enabled: false}
+                  beta: {transport: http, url: "http://b/mcp", enabled: false}
+                  fleet: {transport: alias, alias_of: {alpha: a, beta: b}}
+                """,
+            )
+        )
+
+
 def test_unset_env_var_without_default_names_the_variable(tmp_path, monkeypatch):
     """A forgotten key must fail here, not later as a 401 from the upstream."""
     monkeypatch.delenv("NOPE", raising=False)

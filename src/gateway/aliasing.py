@@ -67,6 +67,20 @@ def _no_target() -> Any:
     raise ValidationError(f"alias tool was called without a {TARGET}")
 
 
+def _takes_target(tool: mcp_types.Tool) -> bool:
+    """Whether an upstream tool already declares the gateway's routing argument.
+
+    ``target`` is the fleet's own: it is how the machine gets chosen, and the
+    enum built from the members is the whole interface. A member with its own
+    ``target`` argument would have its description and validation replaced by
+    the gateway's, or its value eaten before the upstream saw it, and an agent
+    filling that field in could not tell which meaning applied. There is no
+    honest merge, so that member's copy of that tool is left out and reported.
+    """
+    schema = tool.input_schema or {}
+    return TARGET in (schema.get("properties") or {})
+
+
 class AliasTool(ProxyTool):
     """One upstream tool, any one of its members as backend, picked per call."""
 
@@ -109,7 +123,11 @@ class AliasProvider(Provider):
     ) -> None:
         super().__init__()
         self.spec = spec
-        self.members = dict(members)
+        # A disabled member is left out here as well as in
+        # :func:`~gateway.upstreams.register_alias`, because the promise is about
+        # this object: a machine that is out for maintenance is not a target the
+        # fleet can name, whatever route the config took to get here.
+        self.members = {name: member for name, member in members.items() if member.enabled}
         self.client_factory = client_factory
         # Without a bound, one member dialing a half-open address holds every
         # tools/list open for the OS TCP timeout, and calls resolve through
@@ -119,6 +137,9 @@ class AliasProvider(Provider):
         self._ttl = spec.ttl if spec.ttl is not None else DEFAULT_TTL
         self._cached: dict[str, Tool] | None = None
         self._cached_at = 0.0
+        #: Fleet tool names already reported as unwritable by this provider, so a
+        #: refresh loop cannot turn one config mistake into one warning per call.
+        self._reported: set[str] = set()
 
     def __repr__(self) -> str:
         return f"AliasProvider({self.spec.name} -> {', '.join(sorted(self._by_label))})"
@@ -141,11 +162,13 @@ class AliasProvider(Provider):
 
         Caching matters more here than elsewhere: a call resolves through
         ``get_tool``, so without a TTL cache every single call would fan a
-        ``tools/list`` out to the whole fleet. ``ttl: 0`` disables it, which is
-        what you want while a fleet is being rolled out and tool lists move.
+        ``tools/list`` out to the whole fleet. ``ttl: 0`` disables the cache,
+        which is what you want while a fleet is being rolled out and tool lists
+        move. It does not mean "never expires": a ``0`` ttl is checked as
+        "fresh for zero seconds", which is never.
         """
         now = time.monotonic()
-        if self._cached is not None and (self._ttl <= 0 or now - self._cached_at < self._ttl):
+        if self._cached is not None and self._ttl > 0 and now - self._cached_at < self._ttl:
             return self._cached
 
         # Fan out at the same time: three watchers on three links, read one
@@ -156,6 +179,7 @@ class AliasProvider(Provider):
         )
 
         clusters: dict[str, dict[str, mcp_types.Tool]] = {}
+        refused: dict[str, list[str]] = {}
         for (name, _), advertised in zip(members, results, strict=True):
             label = self.spec.alias_of[name]
             if isinstance(advertised, BaseException):
@@ -166,7 +190,11 @@ class AliasProvider(Provider):
                 if not self._exposes(label, tool.name):
                     logger.debug("alias %s: %s hidden for target %s", self.spec.name, tool.name, label)
                     continue
+                if _takes_target(tool):
+                    refused.setdefault(tool.name, []).append(label)
+                    continue
                 clusters.setdefault(tool.name, {})[label] = tool
+        self._report_refused(refused)
 
         # Keyed by the public name, because that is the key the server looks a
         # call up by; keying by the upstream name makes every call "unknown tool".
@@ -200,8 +228,29 @@ class AliasProvider(Provider):
         return [tool for tool in tools if policy.exposes(tool.name)]
 
     def _exposes(self, label: str, tool_name: str) -> bool:
-        """Per-target visibility, matched against the member's own tool names."""
-        return any(fnmatch.fnmatch(tool_name, glob) for glob in self.spec.globs_for_label(label))
+        """Per-target visibility, matched against the member's own tool names.
+
+        Case-sensitive on purpose: ``expose: [Run]`` is a statement about a tool
+        called ``Run``, and a fleet that routes by argument should not have its
+        meaning changed by the casing of an unrelated name.
+        """
+        return any(fnmatch.fnmatchcase(tool_name, glob) for glob in self.spec.globs_for_label(label))
+
+    def _report_refused(self, refused: dict[str, list[str]]) -> None:
+        """Say once why a member's tool could not join the fleet surface."""
+        for base, labels in sorted(refused.items()):
+            if base in self._reported:
+                continue
+            self._reported.add(base)
+            logger.warning(
+                "alias %s: %s already takes a %r argument on %s, which is the fleet's own "
+                "routing argument, so those machines are not offered as targets for it. Rename "
+                "the upstream's argument, or reach them through their own namespace.",
+                self.spec.name,
+                base,
+                TARGET,
+                ", ".join(sorted(labels)),
+            )
 
     def _merge(self, base: str, copies: dict[str, mcp_types.Tool]) -> Tool:
         """One advertised tool, whose ``target`` enum says where it can go."""

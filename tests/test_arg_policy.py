@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 from fastmcp import Client, FastMCP
+from fastmcp.server.providers.proxy import ProxyClient
 
 from conftest import names, payload
 from gateway.aliasing import TARGET
@@ -204,3 +205,97 @@ async def test_rules_never_hide_a_tool_that_is_still_exposed():
 
     async with Client(gateway) as client:
         assert {"fleet_run", "fleet_read_file"} <= names(await client.list_tools())
+
+
+def wide_upstream() -> FastMCP:
+    """One machine with a tool and a prompt that take the same argument.
+
+    The prompt is the interesting half: the upstream writes the template, the
+    client fills in the argument, and what comes out the other side is a shell
+    command just like the tool's.
+    """
+    app = FastMCP("wide")
+
+    @app.tool()
+    def run(command: str) -> str:
+        """Run one command."""
+        return f"ran:{command}"
+
+    @app.prompt()
+    def triage(command: str) -> str:
+        """Triage this host, starting with this command."""
+        return f"template:{command}"
+
+    return app
+
+
+def plain_gateway(*, rules: list[dict]):
+    """A normal prefixed upstream, which is where prompts are published."""
+    app = wide_upstream()
+    config = GatewayConfig.from_document(
+        {
+            "name": "plain-gw",
+            "upstreams": {"wide": {"transport": "http", "url": "http://wide/mcp", "ttl": 0}},
+            "arg_rules": rules,
+        }
+    )
+    return build_gateway(config, lambda _spec: ProxyClient(app, forward_incoming_headers=False))
+
+
+async def test_a_prompt_is_checked_by_the_same_rules_as_a_tool():
+    """A rule that watches ``run`` has to watch the prompt that builds a ``run``."""
+    rules = [{"tool": "wide_triage", "arg": "command", "contains": ["rm -rf"], "reason": "not from here"}]
+    gateway = plain_gateway(rules=rules)
+
+    async with Client(gateway) as client:
+        prompt = await client.get_prompt("wide_triage", {"command": "uptime"})
+        assert "template:uptime" in str(prompt)
+
+        with pytest.raises(Exception, match="not from here"):
+            await client.get_prompt("wide_triage", {"command": "rm -rf /"})
+
+
+async def test_a_prompt_rule_is_written_with_the_public_name():
+    """Rules match the name the client sent, so a prompt is named like a tool."""
+    rules = [{"tool": "triage", "arg": "command", "contains": ["rm -rf"]}]
+    gateway = plain_gateway(rules=rules)
+
+    async with Client(gateway) as client:
+        prompt = await client.get_prompt("wide_triage", {"command": "rm -rf /"})
+        assert "template:rm -rf /" in str(prompt), "the bare name does not gate wide_triage"
+
+
+async def test_a_disabled_member_contributes_no_argument_rules():
+    """No target, no rules: the machine is not callable under any name.
+
+    A rule left behind would speak about a call that cannot happen, and a
+    requirement (``deny: false``) written for a retired machine would keep gating
+    the fleet's published tool for no reason at all.
+    """
+
+    def build(beta_enabled: bool):
+        apps = {host: watcher(host, []) for host in ("alpha", "beta")}
+        document = {
+            "name": "policy-gw",
+            "upstreams": {
+                "alpha": {"transport": "http", "url": "http://alpha/mcp", "ttl": 0},
+                "beta": {
+                    "transport": "http",
+                    "url": "http://beta/mcp",
+                    "ttl": 0,
+                    "enabled": beta_enabled,
+                    "policy": {"args": [{"tool": "run", "arg": "command", "match": "shutdown*", "deny": False}]},
+                },
+                "fleet": {"transport": "alias", "alias_of": {"alpha": "alpha", "beta": "beta"}, "ttl": 0},
+            },
+        }
+        return build_gateway(GatewayConfig.from_document(document), lambda spec: Client(apps[spec.name]))
+
+    async with Client(build(True)) as client:
+        with pytest.raises(Exception, match="shutdown"):
+            await client.call_tool("fleet_run", {TARGET: "alpha", "command": "uptime"})
+
+    async with Client(build(False)) as client:
+        result = await client.call_tool("fleet_run", {TARGET: "alpha", "command": "uptime"})
+
+    assert payload(result)["stdout"] == "alpha:uptime", "the retired member's requirement is gone with it"

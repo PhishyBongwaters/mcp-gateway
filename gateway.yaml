@@ -5,7 +5,11 @@
 name: mcp-gateway
 listen:
   host: 127.0.0.1
-  port: 8000
+  port: 8000                      # watcher-mcp owns 8000 on every box in this fleet; move it here
+  # allowed_hosts: [1070-d.tailnet.example]   # names a front end puts in Host: tailscale serve, nginx.
+  #                                         # Replace tailnet.example with your tailnet from `tailscale status`
+  # host_origin_protection: auto  # auto | on | off; auto guards a loopback bind, off means any page that
+                                  # can resolve this port can call every tool the gateway exposes
 
 upstreams:
   # stdio: the gateway owns a subprocess per session

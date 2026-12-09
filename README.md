@@ -13,8 +13,9 @@ MCP client  ──▶  http://127.0.0.1:8000/mcp  ──▶  calc      (stdio su
                                                            name)
 ```
 
-Status: **aggregation, tool policy, argument policy and the fleet surface
-work**, with tests. No auth in front of the gateway yet, on purpose.
+Status: **aggregation, tool policy, argument policy, the fleet surface and the
+HTTP Host/Origin guard work**, with tests. No auth in front of the gateway yet,
+on purpose.
 
 ## Run it
 
@@ -29,10 +30,13 @@ uv pip install -e ".[dev]"
 
 `-c path/to/config.yaml` and `--env path/to/keys.env` go **before** the
 subcommand; `--env` names the `KEY=value` file that fills `${VAR}` references the
-process environment does not, and the default is `.env` beside the config. Point a
-real client at it with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp`
-— the default `gateway.yaml` listens on 8000, which is watcher-mcp's port on every box
-in this fleet, so move it before starting a gateway on a watcher box.
+process environment does not, and the default is `.env` beside the config. A
+variable that is set wins over any `${VAR:-fallback}` written next to it, and a
+reference the environment and the file both fail to fill stops the gateway at
+startup instead of sending a truncated token upstream. Point a real client at it
+with `npx @modelcontextprotocol/inspector http://127.0.0.1:8000/mcp` — the default
+`gateway.yaml` listens on 8000, which is watcher-mcp's port on every box in this
+fleet, so move it before starting a gateway on a watcher box.
 
 `mcp-gateway tools` connects to everything and prints the two lists that matter
 — what the endpoint publishes, and what each backend actually offers. The gap
@@ -67,14 +71,17 @@ from the environment at load time so secrets stay out of the file:
 
 ```yaml
 name: mcp-gateway
-listen: {host: 127.0.0.1, port: 8000}
+listen:
+  host: 127.0.0.1
+  port: 8000
+  allowed_hosts: [1070-d.tailnet.example]   # names a front end presents; see "Running it as a service"
 
 upstreams:
   calc:
     transport: stdio
     command: python
     args: ["examples/calc_server.py"]
-    ttl: 60                        # cache this upstream's tool list; 0 refetches
+    ttl: 60                        # cache this upstream's tool list; 0 refetches every call
     policy: {default: deny, allow: ["add"]}
 
   echo:
@@ -82,6 +89,10 @@ upstreams:
     url: "${ECHO_URL:-http://127.0.0.1:8001/mcp}"
     headers: {Authorization: "Bearer ${ECHO_TOKEN}"}
     policy: {default: allow, deny: ["rev*"]}
+
+  watchers:
+    transport: alias               # one fleet of identical servers: see "A fleet of the same server"
+    ttl: 0                         # fleets default to 30s; 0 re-reads them per call
 
 arg_rules:                         # the gateway checks these, so use published names
   - tool: echo_say
@@ -119,19 +130,43 @@ matching quotes is removed, lines that are not `NAME=value` are skipped (the ups
 own `.env` is full of keys this gateway never asks for), and a value is never expanded
 again, so a token containing `${…}` stays itself.
 
-## Tool policy
+A reference the environment *and* the file both fail to fill is refused at load,
+and the check looks at the text as written in the file, so a typo that only looks
+like a reference is caught in the same place:
 
-Matched against each upstream's **own** tool names, before the `<upstream>_`
-prefix is applied:
+```
+config error: gateway.yaml: upstream 'echo': headers.Authorization: ${TOKEN-} is not a
+complete ${VAR} or ${VAR:-default} reference (did you mean ${TOKEN:-}?). In gateway.yaml:
+headers.Authorization: "Bearer ${TOKEN-}"
+```
+
+That case matters because YAML's plain-scalar rules drop a trailing `-`: the file
+above would have sent `Bearer ${TOKEN` as the bearer token and the upstream would
+have answered 401.
+
+## Policy
+
+`policy` is matched against each upstream's **own** names, before the
+`<upstream>_` prefix is applied, and it covers all four MCP surfaces — tools,
+prompts, resources and resource templates:
 
 - `default: allow` exposes everything unless `deny` matches; `default: deny`
   exposes only what `allow` matches. Writing `allow` while `default: allow` is
   rejected, because a written-out allow list that hides nothing is a config that
   reads like a lockdown and isn't one.
 - `deny` always wins.
-- Hiding happens in two places deliberately: the tool is absent from
-  `tools/list` **and** refused by name at `tools/call`, because a client can
-  call a tool it was never shown.
+- Hiding happens in two places deliberately: the item is absent from the list
+  call **and** refused by name on the read (`tools/call`, `prompts/get`,
+  `resources/read`), because a client can ask for something it was never shown.
+  A `default: deny` with `allow: [run]` therefore hides an upstream's prompts and
+  files too — which is what a lockdown means, and the gateway logs what each
+  policy hid so the effect is never silent.
+- Patterns are matched case-sensitively, so `deny: ["run"]` does not also hide a
+  `RUN` tool.
+- Resources and templates are matched on their **bare** upstream URI
+  (`notes://one`, `files://{path}`); what clients see has the namespace folded
+  into the path, which is the shape described under "What the endpoint actually
+  publishes".
 - Upstream credentials are the gateway's to inject, never relayed from the
   caller (`forward_incoming_headers=False`).
 - `verify` takes `false` or a CA file for https upstreams whose certificate
@@ -189,8 +224,15 @@ Members are read at the same time, and `timeout` is the budget for one member's
 resolves through the merged view, so a machine whose tailnet address accepts a TCP
 connection and then says nothing would otherwise stall every listing and every
 call. `timeout: 1.5` cuts such a member off; `ttl` decides how often the fleet is
-re-read, and `ttl: 0` re-reads it for every call, which is what you want while the
-fleet is being rolled out.
+re-read and defaults to 30s, and `ttl: 0` re-reads it for every call, which is what
+you want while the fleet is being rolled out.
+
+`enabled: false` takes a member out of the fleet entirely — not just off the
+`target` enum but out of the tool's existence, out of the fleet's arg rules and
+out of the `target` enum, so a machine taken for maintenance cannot be named by a
+model that read an older listing. A member that merely declares an argument named
+`target` is dropped from any tool whose published schema would collide with the
+fleet's own routing argument, and the gateway says which member and which tool.
 
 `mcp-gateway -c examples/gateway.fleet.yaml tools` reports both layers of
 hiding — what each member's own `policy` hides, and what the alias's `expose`
@@ -262,6 +304,39 @@ gateway dials, never one it starts, so easy-mcp runs first —
 `python -m easy_mcp --config mcp.yml` — and the arg rules in that file show one
 policy layer guarding both classes at once, by published name.
 
+## What the endpoint actually publishes
+
+`mcp-gateway tools` is the way to see this, because the namespaced names are not
+the names written in the config. For one upstream called `wide`:
+
+```
+tools              wide_run                    <upstream>_ prefix
+prompts            wide_triage                 <upstream>_ prefix
+resources          notes://wide/one            namespace folded into the path
+resource templates files://wide/{path}         namespace folded into the path
+```
+
+The namespace goes in the **path**, not the scheme, so a URI allow-list written as
+`watcher_god_files://…` matches nothing — it is `files://watcher_god/{path}`. And
+policy still matches the bare upstream form (`notes://one`, `files://{path}`),
+because policy runs before the namespace is applied.
+
+A fleet (`transport: alias`) publishes one tool row per base name, each with a
+required `target` enum. It publishes no prompts, resources or templates of its
+own: a member's files stay reachable under the member's own upstream name, which
+`own_namespace: false` hides along with the member's tools.
+
+Two free defences worth knowing about, both inherited from FastMCP rather than
+written here:
+
+- A tool argument named `path`, `file_path`, `filePath`, `filepath`, `path_param`
+  or `targetPath` is validated by FastMCP's `resource_security` before your server
+  code runs: `..`, absolute paths and null bytes are rejected. Arg rules still
+  carry the policy you care about; this only means "does fnmatch's `*` crossing
+  `/`" is not the whole story.
+- `ttl: 0` on an upstream or a fleet means no caching at all, so a backend that
+  gains or loses tools shows up on the next call.
+
 ## Running it as a service
 
 The gateway is one process on one machine, and that machine has to reach every
@@ -275,13 +350,41 @@ Keep the listener on loopback. The gateway has no authentication of its own yet
 TLS instead, the same way watcher-mcp is already reached:
 
 ```yaml
-listen: {host: 127.0.0.1, port: 9000}    # in gateway.yaml
+listen:
+  host: 127.0.0.1
+  port: 9000
+  allowed_hosts: [1070-d.tailnet.example]   # or ["*.tailnet.example"] for the whole tailnet
 ```
 
 ```bash
 tailscale serve --https=9443 http://127.0.0.1:9000
 # clients: https://<machine>.<your-tailnet>.ts.net:9443/mcp   (from `tailscale status`)
 ```
+
+Loopback plus a TLS terminator is exactly the shape a DNS-rebinding attack aims
+at: a page in the user's browser resolves a name the attacker owns to
+`127.0.0.1`, and the browser then talks to the gateway as if it were any other
+site. The gateway therefore checks `Host` and `Origin` before a request reaches a
+session, which is what watcher-mcp's `WATCHER_MCP_ALLOWED_HOSTS` is for and what
+`tailscale serve`'s own 421 page is. A request whose `Host` the gateway was not
+configured to answer gets `421 Misdirected Request`; a browser from another origin
+gets `403`.
+
+The check runs by default (`listen.host_origin_protection: auto`), and the address
+the socket is bound to is always allowed, so `127.0.0.1` clients keep working with
+nothing configured. Behind `tailscale serve`, the MagicDNS name arrives as the
+`Host`, so list it in `allowed_hosts` — the startup line prints exactly what is
+accepted:
+
+```
+Host/Origin protection on (auto); Host must be one of: 127.0.0.1, localhost, ::1, 1070-d.tailnet.example
+```
+
+`auto` is the conservative half of the rule: it validates a loopback bind, and a
+bind to `0.0.0.0` only once `allowed_hosts` names the public names — which is why
+the line says so when it isn't configured. A front end that rewrites `Host` before
+forwarding is the one case that needs `host_origin_protection: off`, and turning it
+off should be a decision you made, not a default you inherited.
 
 Check what the box already answers before picking either number: `tailscale serve
 status` shows 443 and 17493 taken on 1070-d, watcher-mcp owns 8000 on every box, and

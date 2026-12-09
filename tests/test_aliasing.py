@@ -352,6 +352,148 @@ async def test_a_member_denied_everything_contributes_no_fleet_targets():
             assert "beta" not in enum, f"{tool.name} still offers the denied member"
 
 
+async def test_a_disabled_member_is_not_offered_as_a_target():
+    """``enabled: false`` takes a machine out of rotation, fleet included.
+
+    A member that is still offered as a ``target`` undoes the switch: the agent
+    picks the machine that was just turned off and the call fails somewhere it
+    looks like a transport problem. The enum is the contract, so the disabled
+    name has to be gone from it.
+    """
+    apps = {host: watcher(host) for host in ("alpha", "beta")}
+    document = fleet_document(["alpha", "beta"])
+    document["upstreams"]["beta"]["enabled"] = False
+
+    gateway = build_gateway(GatewayConfig.from_document(document), in_process(apps))
+
+    async with Client(gateway) as client:
+        tools = await client.list_tools()
+        assert schema_of(tools, "fleet_run")["properties"][TARGET]["enum"] == ["alpha"]
+        assert "beta_run" not in names(tools)
+        with pytest.raises(Exception, match="beta"):
+            await client.call_tool("fleet_run", {TARGET: "beta", "command": "id"})
+
+
+async def test_a_fleet_with_no_enabled_members_is_a_config_error():
+    """A fleet that can run nowhere should not start."""
+    document = fleet_document(["alpha", "beta"])
+    for name in ("alpha", "beta"):
+        document["upstreams"][name]["enabled"] = False
+
+    with pytest.raises(ConfigError, match="every member is disabled"):
+        GatewayConfig.from_document(document)
+
+
+async def test_ttl_zero_asks_the_fleet_again_instead_of_keeping_the_first_answer():
+    """While a fleet is rolling out, its tool lists move.
+
+    ``ttl: 0`` is how the operator says "do not keep me looking at the old
+    answer". A ``0`` ttl read as "fresh for zero seconds" is never fresh; read as
+    "no bound" it is a cache that never expires, which is the opposite request.
+    """
+    apps = {"beta": watcher("beta", without=("run",))}
+    stage = {"without": ("run",)}
+
+    def factory(spec: UpstreamSpec):
+        if spec.name == "alpha":
+            return Client(watcher("alpha", without=stage["without"]))
+        return Client(apps[spec.name])
+
+    gateway = build_gateway(GatewayConfig.from_document(fleet_document(["alpha", "beta"])), factory)
+
+    async with Client(gateway) as client:
+        assert "fleet_run" not in names(await client.list_tools())
+        stage["without"] = ()
+        tools = await client.list_tools()
+
+    assert schema_of(tools, "fleet_run")["properties"][TARGET]["enum"] == ["alpha"]
+
+
+async def test_a_positive_ttl_is_what_keeps_the_previous_answer():
+    """The other half of ``ttl: 0``: with a ttl, the listing really is cached."""
+    apps = {"beta": watcher("beta", without=("run",))}
+    stage = {"without": ("run",)}
+
+    def factory(spec: UpstreamSpec):
+        if spec.name == "alpha":
+            return Client(watcher("alpha", without=stage["without"]))
+        return Client(apps[spec.name])
+
+    document = fleet_document(["alpha", "beta"], ttl=300)
+    gateway = build_gateway(GatewayConfig.from_document(document), factory)
+
+    async with Client(gateway) as client:
+        assert "fleet_run" not in names(await client.list_tools())
+        stage["without"] = ()
+        tools = await client.list_tools()
+
+    assert "fleet_run" not in names(tools), "a 300s fleet ttl should not have re-asked"
+
+
+async def test_expose_globs_are_case_sensitive_like_every_other_pattern():
+    """``expose: {alpha: [Run]}`` speaks about a tool called ``Run``.
+
+    ``fnmatch.fnmatch`` folds case through ``normcase`` on Windows, so the same
+    fleet file would route differently depending on which machine read it.
+    """
+    apps = {host: watcher(host) for host in ("alpha", "beta")}
+    gateway = build(["alpha", "beta"], apps, expose={"alpha": ["Run"], "beta": ["*"]})
+
+    async with Client(gateway) as client:
+        tools = await client.list_tools()
+
+    assert schema_of(tools, "fleet_run")["properties"][TARGET]["enum"] == ["beta"]
+
+
+def member_that_takes_target(host: str) -> FastMCP:
+    """An upstream whose own tool already has an argument called ``target``."""
+    app = FastMCP(f"member-{host}")
+
+    @app.tool()
+    def probe(target: str) -> dict:
+        """Probe something, where the upstream picks the thing itself."""
+        return {"host": host, "probe": target}
+
+    return app
+
+
+async def test_a_member_already_using_target_is_left_out_of_that_tool(caplog):
+    """The fleet's routing argument belongs to the fleet.
+
+    A member with its own ``target`` would have its validation replaced by the
+    gateway's, or its value eaten before the upstream saw it, and an agent
+    filling the field in could not tell which meaning applied. There is no
+    honest merge, so that member's copy is dropped and said out loud once.
+    """
+
+    def alpha() -> FastMCP:
+        app = watcher("alpha")
+
+        @app.tool()
+        def probe(query: str) -> dict:
+            """Probe something."""
+            return {"host": "alpha", "probe": query}
+
+        return app
+
+    apps = {"alpha": alpha, "beta": lambda: member_that_takes_target("beta")}
+    gateway = build_gateway(
+        GatewayConfig.from_document(fleet_document(["alpha", "beta"])),
+        lambda spec: Client(apps[spec.name]()),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="gateway.aliasing"):
+        async with Client(gateway) as client:
+            tools = await client.list_tools()
+            result = await client.call_tool("fleet_probe", {TARGET: "alpha", "query": "dns"})
+
+    assert schema_of(tools, "fleet_probe")["properties"][TARGET]["enum"] == ["alpha"], (
+        "beta's copy of probe cannot join a fleet that routes by target"
+    )
+    assert "already takes a 'target'" in caplog.text
+    assert payload(result) == {"host": "alpha", "probe": "dns"}
+
+
 def test_alias_config_is_checked_before_anything_connects():
     base = {"alpha": {"transport": "http", "url": "http://x/mcp"}}
     alias = {"transport": "alias", "alias_of": {"alpha": "alpha"}}

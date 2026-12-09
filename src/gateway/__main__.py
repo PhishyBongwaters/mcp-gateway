@@ -6,7 +6,8 @@ import argparse
 import asyncio
 import logging
 import sys
-from fnmatch import fnmatch
+from fnmatch import fnmatchcase
+from ipaddress import ip_address
 from pathlib import Path
 
 from .aliasing import TARGET
@@ -109,7 +110,7 @@ async def _print_tools(config: GatewayConfig) -> int:
             # on that box, the alias's expose is what the surface advertises per target
             policy = ToolPolicy.from_spec(config.upstreams[member_name].policy)
             kept = [tool for tool in names if policy.exposes(tool)]
-            visible = [tool for tool in kept if any(fnmatch(tool, glob) for glob in alias.globs_for_label(label))]
+            visible = [tool for tool in kept if any(fnmatchcase(tool, glob) for glob in alias.globs_for_label(label))]
             print(f"    {label}: {len(names)} advertised, {len(kept)} past policy, {len(visible)} reachable on target")
             if by_policy := [tool for tool in names if tool not in kept]:
                 print(f"      hidden by policy: {', '.join(by_policy)}")
@@ -117,6 +118,53 @@ async def _print_tools(config: GatewayConfig) -> int:
                 print(f"      hidden by expose: {', '.join(by_expose)}")
 
     return failures
+
+
+def _is_loopback(host: str) -> bool:
+    """Whether ``host`` is the machine itself, as the transport's guard sees it.
+
+    Mirrors the check FastMCP applies to the bound address, because the note is
+    only useful if it describes the rule that is really in force.
+    """
+    try:
+        return host == "localhost" or ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_unspecified(host: str) -> bool:
+    """Whether ``host`` is a bind address like ``0.0.0.0``, not a name a client sends."""
+    try:
+        return ip_address(host).is_unspecified
+    except ValueError:
+        return False
+
+
+def _guard_note(config: GatewayConfig, host: str) -> str:
+    """One line about what the HTTP endpoint will accept in ``Host``.
+
+    Worth printing because the failure it prevents is confusing: a TLS
+    terminator or ``tailscale serve`` in front of a loopback bind presents the
+    public name, and a gateway that only trusts loopback answers 421 to every
+    request. Saying what is trusted, next to the URL, is what makes that a
+    two-second fix instead of an afternoon.
+    """
+    guard = config.http_guard_kwargs()
+    if guard["host_origin_protection"] is False:
+        return "Host/Origin protection is off: any page that can resolve this host can call it"
+    # ``0.0.0.0`` is a bind, not a name a client can put in ``Host``, so the
+    # bound address only joins the list when it is a real address -- the same
+    # rule the transport applies.
+    accepted = ["127.0.0.1", "localhost", "::1", *config.allowed_hosts]
+    if not _is_unspecified(host):
+        accepted.insert(0, host)
+    note = (
+        f"Host/Origin protection on ({config.host_origin_protection}); "
+        f"Host must be one of: {', '.join(dict.fromkeys(accepted))}"
+    )
+    if config.host_origin_protection == "auto" and not _is_loopback(host) and not config.allowed_hosts:
+        note += " -- auto leaves a public bind unchecked unless allowed_hosts names the public names"
+    return note
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -138,7 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     port = getattr(args, "port", None) or config.listen_port
     server = build_gateway(config)
     print(f"{config.name}: {len(config.upstreams)} upstreams -> http://{host}:{port}/mcp")
-    server.run(transport="http", host=host, port=port, show_banner=False)
+    print(f"  {_guard_note(config, host)}")
+    server.run(transport="http", host=host, port=port, show_banner=False, **config.http_guard_kwargs())
     return 0
 
 
