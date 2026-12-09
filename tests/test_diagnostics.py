@@ -138,15 +138,15 @@ def fail_connect(monkeypatch, error: BaseException) -> None:
 def test_a_refused_port_is_reported_as_an_unused_port(monkeypatch):
     """The machine is up and the port is empty: start the server, not the machine."""
     fail_connect(monkeypatch, ConnectionRefusedError())
-    why = explain_failure(http_upstream("http://192.168.2.20:8000/mcp"), timeout=0.5)
-    assert "nothing listens on 192.168.2.20:8000" in why
+    why = explain_failure(http_upstream("http://192.168.1.20:8000/mcp"), timeout=0.5)
+    assert "nothing listens on 192.168.1.20:8000" in why
 
 
 def test_dropped_packets_are_not_reported_as_an_unused_port(monkeypatch):
     """The LAN case: no RST comes back, so say it was never answered, not unused."""
     fail_connect(monkeypatch, TimeoutError())
-    why = explain_failure(http_upstream("http://192.168.2.20:9999/mcp"), timeout=0.5)
-    assert "192.168.2.20:9999 never answered" in why
+    why = explain_failure(http_upstream("http://192.168.1.20:9999/mcp"), timeout=0.5)
+    assert "192.168.1.20:9999 never answered" in why
     assert "nothing listens" not in why
 
 

@@ -13,7 +13,9 @@
 # them (`Authorization: Bearer <key>` or `X-API-Key`).
 #
 # If a watcher sets WATCHER_MCP_ALLOWED_HOSTS, the name the gateway dials has to be
-# in that list, or the watcher answers 421 before MCP is reached.
+# in that list, or the watcher answers 421 before MCP is reached. The gateway has its
+# own version of that check now (listen.allowed_hosts), so a client reaching the
+# gateway is held to the same rule.
 #
 # The ${VAR}s below come from the environment, or from one .env file: the one named by
 # --env, or `.env` beside this config. The local member's key is already on the box that
@@ -49,6 +51,13 @@ listen:
   # the port. Reach it from other machines with a tailnet address rather than a
   # public one - see "Running it as a service" in the README.
   port: 9000
+  # The gateway's own Host/Origin guard, separate from each watcher's
+  # WATCHER_MCP_ALLOWED_HOSTS. Only needed once something fronts this port: a
+  # `tailscale serve` mapping or a reverse proxy puts a name in Host, and that name
+  # has to be listed here or the gateway answers 421 to it. Bound loopback, as here,
+  # is already covered.
+  # allowed_hosts: [1070-d.tailnet.example]        # or ["*.tailnet.example"]
+  # host_origin_protection: auto                   # auto | on | off
 
 upstreams:
   # --- the fleet: real servers, reached over the tailnet ----------------------
@@ -81,8 +90,8 @@ upstreams:
   watcher_1070d:
     transport: http
     url: https://1070-d.tailnet.example/mcp
-    # Also answers on the LAN (http://192.168.2.20:8000/mcp) and on the tailnet
-    # address (http://100.119.58.122:8000/mcp). Plain HTTP is fine inside the
+    # Also answers on the LAN (http://192.168.1.20:8000/mcp) and on the tailnet
+    # address (http://100.64.0.2:8000/mcp). Plain HTTP is fine inside the
     # tailnet, and loopback is cheaper when the gateway runs on this box; HTTPS
     # here just means one shape for all three members and no plaintext key.
     headers: {Authorization: "Bearer ${WATCHER_1070D_KEY}"}
@@ -96,7 +105,7 @@ upstreams:
     transport: http
     url: https://debian.tailnet.example/mcp
     # HTTPS only: this box has the 443 serve mapping and no tailnet :8000 one, so
-    # 100.74.78.5:8000 refuses. Tailscale serves that cert from its own root; if
+    # 100.64.0.3:8000 refuses. Tailscale serves that cert from its own root; if
     # the tailnet CA is not in this machine's trust store, point verify at it
     # rather than disabling the check: verify: "C:/path/to/tailscale-root-ca.pem"
     headers: {Authorization: "Bearer ${WATCHER_DEBIAN_KEY}"}
@@ -179,7 +188,7 @@ arg_rules:
     deny: false
   - tool: watchers_read_file
     arg: path
-    match: "C:/Users/macdo/Documents/*"
+    match: "C:/Users/you/Documents/*"
     deny: false
 
   # Nothing that looks like someone else's credential material.

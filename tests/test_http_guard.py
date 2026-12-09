@@ -147,8 +147,8 @@ async def test_a_public_bind_still_needs_no_exception_for_its_own_address():
     """The address the socket is bound to is always allowed; a foreign one is not."""
     app = app_for(guarded_config(mode="on", hosts=["mcp.tailnet.example"]))
 
-    assert await status_of(app, host="100.101.102.103", server=("100.101.102.103", 8000)) == REACHED_THE_SERVER
-    assert await status_of(app, host="evil.example", server=("100.101.102.103", 8000)) == 421
+    assert await status_of(app, host="100.64.0.9", server=("100.64.0.9", 8000)) == REACHED_THE_SERVER
+    assert await status_of(app, host="evil.example", server=("100.64.0.9", 8000)) == 421
 
 
 @pytest.mark.parametrize(("mode", "expected"), [("auto", "auto"), ("on", True), ("off", False)])
