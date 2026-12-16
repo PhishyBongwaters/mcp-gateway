@@ -18,6 +18,7 @@ from dataclasses import replace
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.client import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from fastmcp.server.providers.proxy import ProxyClient, ProxyProvider
@@ -133,7 +134,11 @@ def register_alias(
 
 def build_gateway(config: GatewayConfig, factory: Factory | None = None) -> FastMCP:
     """Assemble a runnable gateway from validated configuration."""
-    server = FastMCP(name=config.name)
+    auth = None
+    if config.auth_token:
+        auth = StaticTokenVerifier(tokens={config.auth_token: {"client_id": "gateway-client", "scopes": []}})
+        logger.info("bearer auth active: one static token required")
+    server = FastMCP(name=config.name, auth=auth)
 
     plain = {name: spec for name, spec in config.upstreams.items() if not isinstance(spec, AliasSpec)}
     aliases = {name: spec for name, spec in config.upstreams.items() if isinstance(spec, AliasSpec) and spec.enabled}

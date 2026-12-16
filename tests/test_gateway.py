@@ -122,3 +122,14 @@ def test_the_fleet_example_config_is_valid():
     for member in fleet.members:
         assert config.upstreams[member].policy.default == "deny"
     assert [rule.tool for rule in config.arg_rules if rule.tool == "watchers_run"]
+
+
+def test_auth_token_wires_a_static_verifier():
+    config = GatewayConfig(name="gw", auth_token="s3cret-test")
+    server = build_gateway(config)
+    assert server.auth is not None
+
+
+def test_no_auth_token_leaves_server_open():
+    server = build_gateway(GatewayConfig(name="gw"))
+    assert server.auth is None

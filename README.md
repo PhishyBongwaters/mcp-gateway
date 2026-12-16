@@ -357,8 +357,10 @@ upstream and be reachable by the clients. Pick the always-on box rather than the
 you are typing on: on this fleet that is 1070-d, which dials its own watcher over
 loopback and the other two over the tailnet.
 
-Keep the listener on loopback. The gateway has no authentication of its own yet
-(Slice 3), so `0.0.0.0` is not "exposed, will add auth later", it is every watcher's
+Keep the listener on loopback. Optional bearer auth: set
+`listen.auth_token: "${GATEWAY_AUTH_TOKEN}"` and clients must send
+`Authorization: Bearer <token>` (401 otherwise). Without it the gateway has
+no authentication of its own (OAuth is Slice 3), so `0.0.0.0` is not "exposed, will add auth later", it is every watcher's
 `run` handed to whatever can route to the port. Reach other machines with tailscale's
 TLS instead, the same way watcher-mcp is already reached:
 

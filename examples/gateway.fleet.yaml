@@ -56,6 +56,7 @@ listen:
   # `tailscale serve` mapping or a reverse proxy puts a name in Host, and that name
   # has to be listed here or the gateway answers 421 to it. Bound loopback, as here,
   # is already covered.
+  # auth_token: "${GATEWAY_AUTH_TOKEN}"   # optional bearer token clients must send
   # allowed_hosts: [1070-d.tailnet.example]        # or ["*.tailnet.example"]
   # host_origin_protection: auto                   # auto | on | off
 

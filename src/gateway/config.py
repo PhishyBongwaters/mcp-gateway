@@ -635,7 +635,7 @@ class AliasSpec:
 
 
 #: Everything ``listen:`` accepts. A typo here would silently drop the setting.
-_LISTEN_KEYS = {"host", "port", "host_origin_protection", "allowed_hosts", "allowed_origins"}
+_LISTEN_KEYS = {"host", "port", "host_origin_protection", "allowed_hosts", "allowed_origins", "auth_token"}
 
 
 @dataclass(frozen=True)
@@ -648,6 +648,7 @@ class GatewayConfig:
     host_origin_protection: str = "auto"
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    auth_token: str = ""
 
     def enabled_upstreams(self) -> list[UpstreamSpec | AliasSpec]:
         return [spec for spec in self.upstreams.values() if spec.enabled]
@@ -709,6 +710,7 @@ class GatewayConfig:
             host_origin_protection=_as_guard(listen.get("host_origin_protection"), "listen.host_origin_protection"),
             allowed_hosts=tuple(_as_env_list(listen.get("allowed_hosts"), "listen.allowed_hosts")),
             allowed_origins=tuple(_as_env_list(listen.get("allowed_origins"), "listen.allowed_origins")),
+            auth_token=_expand(listen.get("auth_token", ""), "listen.auth_token"),
         )
         config._validate()
         return config

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from gateway.config import AliasSpec, ConfigError, load_config
+from gateway.config import GatewayConfig, AliasSpec, ConfigError, load_config
 
 
 def write(tmp_path, text: str):
@@ -587,3 +587,19 @@ def test_the_mixed_example_is_valid_config():
     assert sorted(cfg.upstreams["watchers"].targets) == ["1070d", "god"]
     assert cfg.upstreams["easy"].url == "http://127.0.0.1:8100/mcp"
     assert [rule.tool for rule in cfg.arg_rules] == ["watchers_run", "easy_echo"], "both classes are guarded by name"
+
+
+def test_listen_auth_token_expands_from_env(monkeypatch):
+    monkeypatch.setenv("GATEWAY_TEST_TOKEN", "s3cret-test")
+    cfg = GatewayConfig.from_document({
+        "listen": {"auth_token": "${GATEWAY_TEST_TOKEN}"},
+        "upstreams": {"echo": {"transport": "http", "url": "http://127.0.0.1:8100/mcp"}},
+    })
+    assert cfg.auth_token == "s3cret-test"
+
+
+def test_no_auth_token_by_default():
+    cfg = GatewayConfig.from_document({
+        "upstreams": {"echo": {"transport": "http", "url": "http://127.0.0.1:8100/mcp"}},
+    })
+    assert cfg.auth_token == ""
