@@ -254,6 +254,19 @@ not merely hidden, and passing its label anyway is refused. `expose` is what the
 surface advertises, so `watchers_run` can exist while one machine is excluded
 from it. A member must clear both for a tool to appear for that target.
 
+An alias can also publish **aggregate** tools: one call that runs an
+upstream tool on every member at once. `aggregate: {fleet_snapshot:
+system_snapshot}` publishes `watchers_fleet_snapshot`, which fans out
+concurrently, bounds each member, and returns one entry per target —
+`{targets: {god: {ok, result}, debian: {ok, error}}}`. An offline member
+is an error entry, not a failed call, because a sleeping machine is an
+answer. Member `policy` and per-target `expose` still apply (aggregation
+is a wider call, not a wider permission), and results are cached for
+`aggregate_ttl` seconds (default 30, `0` disables) so asking twice in a
+minute costs one fan-out. The aggregate tool stays published even when
+every member is down, so the health question never vanishes exactly when
+it matters.
+
 ## Argument policy
 
 Hiding tools cannot protect a machine you deliberately allowed through.

@@ -514,3 +514,56 @@ def test_alias_config_is_checked_before_anything_connects():
 
     with pytest.raises(ConfigError, match="at least one member"):
         GatewayConfig.from_document({"upstreams": {**base, "fleet": {"transport": "alias"}}})
+
+
+async def test_aggregate_calls_every_member_in_one_call_and_caches():
+    """fleet_snapshot shape: one call, one entry per target, then cached."""
+    apps = {host: watcher(host, seeding=index) for index, host in enumerate(("alpha", "beta", "gamma"))}
+    gateway = build(["alpha", "beta", "gamma"], apps, aggregate={"fleet_status": "torrent_status"})
+
+    async with Client(gateway) as client:
+        assert "fleet_fleet_status" in names(await client.list_tools())
+        first = payload(await client.call_tool("fleet_fleet_status", {}))
+        second = payload(await client.call_tool("fleet_fleet_status", {}))
+
+    assert first["ok"] is True and first["cached"] is False
+    assert {label: entry["result"]["seeding"] for label, entry in first["targets"].items()} == {
+        "alpha": 0, "beta": 1, "gamma": 2,
+    }
+    assert second["cached"] is True
+    assert second["targets"] == first["targets"]
+
+
+async def test_aggregate_offline_and_unexposed_members_are_entries_not_failures():
+    apps = {"alpha": watcher("alpha"), "beta": watcher("beta")}
+
+    def factory(spec):
+        if spec.name == "gamma":
+            raise ConnectionError("gamma is asleep")
+        return Client(apps[spec.name])
+
+    document = fleet_document(
+        ["alpha", "beta", "gamma"],
+        policies={"beta": {"policy": {"default": "allow", "deny": ["torrent_status"]}}},
+        aggregate={"fleet_status": "torrent_status"},
+        aggregate_ttl=0,
+    )
+    gateway = build_gateway(GatewayConfig.from_document(document), factory)
+
+    async with Client(gateway) as client:
+        result = payload(await client.call_tool("fleet_fleet_status", {}))
+
+    assert result["ok"] is True  # alpha answered; the call itself did not fail
+    assert result["targets"]["alpha"]["ok"] is True
+    assert result["targets"]["beta"] == {"ok": False, "error": "not exposed for this target"}
+    assert result["targets"]["gamma"]["ok"] is False
+    assert "asleep" in result["targets"]["gamma"]["error"]
+
+
+def test_aggregate_config_names_are_checked():
+    base = {"alpha": {"transport": "http", "url": "http://x/mcp"}}
+    alias = {"transport": "alias", "alias_of": {"alpha": "alpha"}}
+    with pytest.raises(ConfigError, match="aggregate name"):
+        GatewayConfig.from_document({"upstreams": {**base, "fleet": {**alias, "aggregate": {"bad name": "ping"}}}})
+    with pytest.raises(ConfigError, match="plain tool name"):
+        GatewayConfig.from_document({"upstreams": {**base, "fleet": {**alias, "aggregate": {"snap": "a/b"}}}})

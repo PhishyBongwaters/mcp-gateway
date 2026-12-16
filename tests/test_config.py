@@ -558,7 +558,7 @@ def test_the_fleet_example_is_valid_config():
     fleet = cfg.upstreams["watchers"]
     assert isinstance(fleet, AliasSpec)
     assert sorted(fleet.targets) == ["1070d", "debian", "god"]
-    assert fleet.expose["debian"] == ["read_file", "file_*", "system_snapshot", "ping"]
+    assert fleet.expose["debian"] == ["read_file", "file_*", "system_snapshot", "git_status", "log_search", "ping"]
     assert fleet.expose_default is None, "a target with no entry keeps everything its policy allowed"
     assert fleet.default_target is None, "every call has to name a machine"
     assert fleet.own_namespace == ("watcher_god",)

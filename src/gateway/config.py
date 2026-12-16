@@ -509,6 +509,12 @@ class AliasSpec:
     (``watcher-god: god`` means ``target: god``). Members are hidden behind the
     alias unless listed in ``own_namespace``, so the surface stays one row per
     tool while power users can still reach ``watcher_athena_run`` directly.
+
+    ``aggregate`` maps a published suffix to one upstream tool the gateway
+    calls on EVERY member at once (``{fleet_snapshot: system_snapshot}``
+    publishes ``<prefix>_fleet_snapshot``): one call, one small result per
+    target, an offline member as one error entry instead of a failed call.
+    Results are cached for ``aggregate_ttl`` seconds (default 30, 0 = never).
     """
 
     name: str
@@ -521,6 +527,8 @@ class AliasSpec:
     default_target: str | None = None
     timeout: float | None = None
     ttl: float | None = None
+    aggregate: dict[str, str] = field(default_factory=dict)
+    aggregate_ttl: float | None = None
     enabled: bool = True
 
     @property
@@ -556,7 +564,7 @@ class AliasSpec:
     @classmethod
     def from_raw(cls, name: str, raw: Any) -> AliasSpec:
         data = _as_mapping(raw, f"upstream {name!r}")
-        known = {"transport", "alias_of", "expose", "default", "policy", "own_namespace", "prefix", "default_target", "timeout", "ttl", "enabled", "note"}
+        known = {"transport", "alias_of", "expose", "default", "policy", "own_namespace", "prefix", "default_target", "timeout", "ttl", "aggregate", "aggregate_ttl", "enabled", "note"}
         unknown = sorted(set(data) - known)
         if unknown:
             raise ConfigError(f"upstream {name!r}: unknown key(s) {', '.join(unknown)}")
@@ -590,6 +598,8 @@ class AliasSpec:
             default_target=_expand_str(data.get("default_target"), f"upstream {name!r}: default_target"),
             timeout=_as_float(data.get("timeout"), f"upstream {name!r}: timeout"),
             ttl=_as_float(data.get("ttl"), f"upstream {name!r}: ttl", allow_zero=True),
+            aggregate={str(k): str(v) for k, v in _as_mapping(data.get("aggregate"), f"upstream {name!r}: aggregate").items()},
+            aggregate_ttl=_as_float(data.get("aggregate_ttl"), f"upstream {name!r}: aggregate_ttl", allow_zero=True),
             enabled=bool(data.get("enabled", True)),
         )
         spec._validate()
@@ -612,6 +622,11 @@ class AliasSpec:
             raise ConfigError(f"upstream {self.name!r}: own_namespace names {', '.join(unknown_owner)}, which are not members")
         if self.default_target is not None and self.default_target not in labels:
             raise ConfigError(f"upstream {self.name!r}: default_target {self.default_target!r} is not one of {', '.join(sorted(labels))}")
+        for suffix, tool_name in self.aggregate.items():
+            if not _LABEL.match(suffix):
+                raise ConfigError(f"upstream {self.name!r}: aggregate name {suffix!r} must match [A-Za-z0-9][A-Za-z0-9_-]*")
+            if not tool_name or not _LABEL.match(tool_name):
+                raise ConfigError(f"upstream {self.name!r}: aggregate.{suffix} tool {tool_name!r} must be a plain tool name")
 
 
 # --------------------------------------------------------------------------- #

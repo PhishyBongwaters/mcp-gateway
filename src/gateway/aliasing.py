@@ -52,6 +52,10 @@ DEFAULT_TTL = 30.0
 #: and that must not be allowed to stall the endpoint's whole tool table.
 DEFAULT_LIST_TIMEOUT = 10.0
 
+#: How long an aggregate (fleet-wide) result is trusted. Short: it is a
+#: health answer, and a machine that just came back should show up soon.
+DEFAULT_AGGREGATE_TTL = 30.0
+
 #: The member chosen for the call in flight. A ContextVar, not an attribute:
 #: one tool object serves every request, and two callers may aim at different
 #: machines at the same time.
@@ -110,6 +114,24 @@ class AliasTool(ProxyTool):
         return client
 
 
+class AggregateTool(Tool):
+    """One published tool that calls an upstream tool on every member at once.
+
+    The fleet question ("how is every box doing?") otherwise costs one call
+    per machine plus the reading of each answer. This fans out concurrently,
+    bounds each member, and returns one small entry per target: an offline
+    or refusing member is ``{"ok": false, "error": ...}``, never a failed
+    call, because a sleeping machine is an answer, not an exception.
+    """
+
+    _provider: Any = None
+    _suffix: str = ""
+    _upstream_tool: str = ""
+
+    async def run(self, arguments: dict[str, Any], context: Any = None) -> ToolResult:
+        return await self._provider._run_aggregate(self._suffix, self._upstream_tool, arguments or {})
+
+
 class AliasProvider(Provider):
     """Publishes one tool per upstream tool name, addressed by ``target``."""
 
@@ -140,6 +162,9 @@ class AliasProvider(Provider):
         #: Fleet tool names already reported as unwritable by this provider, so a
         #: refresh loop cannot turn one config mistake into one warning per call.
         self._reported: set[str] = set()
+        #: Aggregate results by (suffix, arguments): a fleet snapshot asked
+        #: twice in a minute should cost one fan-out, not two.
+        self._aggregate_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def __repr__(self) -> str:
         return f"AliasProvider({self.spec.name} -> {', '.join(sorted(self._by_label))})"
@@ -199,8 +224,91 @@ class AliasProvider(Provider):
         # Keyed by the public name, because that is the key the server looks a
         # call up by; keying by the upstream name makes every call "unknown tool".
         merged = {f"{self.spec.prefix}_{base}": self._merge(base, copies) for base, copies in clusters.items()}
+        for suffix, upstream_tool in sorted(self.spec.aggregate.items()):
+            published = f"{self.spec.prefix}_{suffix}"
+            if published in merged:
+                logger.warning(
+                    "alias %s: aggregate %s would shadow the upstream tool of the same name; not published",
+                    self.spec.name, published,
+                )
+                continue
+            merged[published] = self._aggregate_tool(suffix, upstream_tool, clusters.get(upstream_tool, {}))
         self._cached, self._cached_at = merged, now
         return merged
+
+    def _aggregate_tool(self, suffix: str, upstream_tool: str, copies: dict[str, mcp_types.Tool]) -> Tool:
+        """The synthetic fleet-wide tool for one ``aggregate`` entry.
+
+        Published even when no member currently offers the upstream tool:
+        a snapshot tool that vanishes exactly when the fleet is down is
+        worse than one that answers with every target offline. The input
+        schema is the upstream schema (minus ``target``) when a member
+        advertises it, a free object until one does.
+        """
+        if copies:
+            parameters = json.loads(json.dumps(_shared_schema(upstream_tool, copies)))
+            parameters.get("properties", {}).pop(TARGET, None)
+            parameters["required"] = [name for name in parameters.get("required", []) if name != TARGET]
+        else:
+            parameters = {"type": "object", "properties": {}, "additionalProperties": True}
+        ttl = self.spec.aggregate_ttl if self.spec.aggregate_ttl is not None else DEFAULT_AGGREGATE_TTL
+        cache_note = f" Results are cached for {ttl:g}s." if ttl > 0 else ""
+        tool = AggregateTool(
+            name=f"{self.spec.prefix}_{suffix}",
+            description=(
+                f"Call {upstream_tool} on every {self.spec.name} target at once and return "
+                f"one entry per target: {{targets: {{label: {{ok, result|error}}}}}}. "
+                f"An offline target is an error entry, not a failed call.{cache_note}"
+            ),
+            parameters=parameters,
+        )
+        tool._provider = self
+        tool._suffix = suffix
+        tool._upstream_tool = upstream_tool
+        return tool
+
+    async def _run_aggregate(self, suffix: str, upstream_tool: str, arguments: dict[str, Any]) -> ToolResult:
+        ttl = self.spec.aggregate_ttl if self.spec.aggregate_ttl is not None else DEFAULT_AGGREGATE_TTL
+        cache_key = json.dumps([suffix, arguments], sort_keys=True, default=str)
+        now = time.monotonic()
+        cached = self._aggregate_cache.get(cache_key)
+        if cached is not None and ttl > 0 and now - cached[0] < ttl:
+            return _aggregate_result({**cached[1], "cached": True})
+
+        labels = sorted((label, name) for name, label in self.spec.alias_of.items() if name in self.members)
+        entries = await asyncio.gather(
+            *(self._aggregate_one(label, self.members[name], upstream_tool, arguments) for label, name in labels)
+        )
+        targets = {label: entry for (label, _), entry in zip(labels, entries, strict=True)}
+        payload = {
+            "ok": any(entry.get("ok") for entry in targets.values()),
+            "tool": upstream_tool,
+            "targets": targets,
+            "cached": False,
+        }
+        if ttl > 0:
+            self._aggregate_cache[cache_key] = (now, payload)
+        return _aggregate_result(payload)
+
+    async def _aggregate_one(
+        self, label: str, spec: UpstreamSpec, upstream_tool: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        """One member aggregate entry. Policy and expose still apply:
+        aggregation is a wider call, not a wider permission."""
+        if not ToolPolicy.from_spec(spec.policy).exposes(upstream_tool) or not self._exposes(label, upstream_tool):
+            return {"ok": False, "error": "not exposed for this target"}
+        # A snapshot can legitimately take longer than a tools/list; the
+        # floor keeps a slow-but-alive member from reading as offline.
+        timeout = max(self.list_timeout, 15.0)
+        try:
+            async with asyncio.timeout(timeout), self.client_factory(spec) as client:
+                result = await client.call_tool(upstream_tool, arguments, raise_on_error=False)
+        except Exception as exc:  # noqa: BLE001 - offline is an entry, not a failure
+            detail = str(exc) or type(exc).__name__
+            return {"ok": False, "error": detail[:300]}
+        if getattr(result, "is_error", False):
+            return {"ok": False, "error": _result_text(result)[:300] or "upstream tool error"}
+        return {"ok": True, "result": _result_value(result)}
 
     def invalidate(self) -> None:
         """Drop the cached view so the next lookup re-reads the fleet."""
@@ -330,3 +438,32 @@ def _note_drift(base: str, copies: dict[str, mcp_types.Tool], *, published: str)
     odd = [label for label, text in descriptions.items() if text != descriptions[published]]
     if odd:
         logger.info("tool %s: description differs on %s", base, ", ".join(sorted(odd)))
+
+
+def _result_text(result: Any) -> str:
+    """The text blocks of a tool result, joined and capped."""
+    parts = [getattr(block, "text", "") for block in getattr(result, "content", []) or []]
+    return "\n".join(part for part in parts if part)[:4000]
+
+
+def _result_value(result: Any) -> Any:
+    """A member answer as plain data: structured content if it sent any
+    (unwrapping the ``{"result": value}`` envelope), else its text,
+    parsed as JSON when it is JSON."""
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict) and set(structured) == {"result"}:
+        return structured["result"]
+    if structured is not None:
+        return structured
+    text = _result_text(result)
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return text
+
+
+def _aggregate_result(payload: dict[str, Any]) -> ToolResult:
+    return ToolResult(
+        content=[mcp_types.TextContent(type="text", text=json.dumps(payload))],
+        structured_content=payload,
+    )

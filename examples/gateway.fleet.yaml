@@ -82,6 +82,9 @@ upstreams:
         - "process_find"
         - "system_snapshot"
         - "service_status"
+        - "git_status"
+        - "log_search"
+        - "batch_run"        # run, repeated with caps; arg rules below cover it
         - "torrent_status"
         - "seed_time"
         # - "shell_*"        # uncomment for persistent shells
@@ -122,6 +125,8 @@ upstreams:
         - "process_find"
         - "system_snapshot"
         - "service_status"
+        - "git_status"
+        - "log_search"
         - "torrent_status"
         - "seed_time"
 
@@ -141,7 +146,7 @@ upstreams:
     # restrict one machine, so a target with no entry keeps everything its own
     # policy allowed.
     expose:
-      debian: ["read_file", "file_*", "system_snapshot", "ping"]
+      debian: ["read_file", "file_*", "system_snapshot", "git_status", "log_search", "ping"]
     # Omitting target is an error; every call has to say which machine.
     default_target: null
     # Power users can still dial one box directly, bypassing the routing argument.
@@ -153,6 +158,11 @@ upstreams:
     # How long the merged fleet view is trusted. 0 re-reads all three per call,
     # which is what you want while the watchers are being rolled out.
     ttl: 30
+    # One call for the whole fleet's health: watchers_fleet_snapshot runs
+    # system_snapshot on all three boxes at once and returns one entry per
+    # target (offline = error entry, not a failed call), cached 30s.
+    aggregate: {fleet_snapshot: system_snapshot}
+    aggregate_ttl: 30
 
   # A second, unrelated server can sit on the same endpoint. easy-mcp is a Python
   # package that serves its YAML-defined tools over HTTP, so it runs as its own
@@ -180,6 +190,13 @@ arg_rules:
     arg: command
     contains: ["tailscale up", "net user", "iptables -F"]
     reason: reconfiguring the box is not a chat-turn decision
+
+  # batch_run is run repeated, so it needs the same rules by its own name;
+  # a rule for watchers_run does not cover it.
+  - tool: watchers_batch_run
+    arg: commands
+    contains: ["rm -rf /", "mkfs", "diskpart", "> /dev/sd", "tailscale up", "net user", "iptables -F"]
+    reason: destructive or reconfiguring, same as watchers_run
 
   # Read paths are allow-listed: one rule with deny: false makes it a requirement.
   - tool: watchers_read_file
